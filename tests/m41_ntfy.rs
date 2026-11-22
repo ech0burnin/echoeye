@@ -277,11 +277,41 @@ async fn flippable_http(l: TcpListener, flag: Arc<AtomicBool>) {
     }
 }
 
-/// What the fake ntfy captured: request path + decoded JSON body.
+/// What the fake ntfy captured (header publish form): request path +
+/// `Title`/`Priority`/`Tags` headers + the plain-text body.
 #[derive(Debug, Clone)]
 struct Captured {
     path: String,
-    json: serde_json::Value,
+    title: Option<String>,
+    priority: Option<u8>,
+    tags: Vec<String>,
+    message: String,
+}
+
+/// Decode one header value as UTF-8: `to_str` rejects non-ASCII
+/// obs-text such as the "—" of a parent-suffixed title.
+fn header_str(h: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    h.get(name).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+}
+
+/// HeaderMap → one captured push (priority parsed, tags split from
+/// the CSV header, absent fields stay None/empty).
+fn captured_from(path: &str, headers: &axum::http::HeaderMap, body: String) -> Captured {
+    Captured {
+        path: path.to_string(),
+        title: header_str(headers, "title"),
+        priority: header_str(headers, "priority").and_then(|v| v.parse().ok()),
+        tags: header_str(headers, "tags")
+            .map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        message: body,
+    }
 }
 
 /// Copy the capture list under a short-lived guard (never held across
@@ -290,8 +320,8 @@ fn snapshot(sink: &Arc<Mutex<Vec<Captured>>>) -> Vec<Captured> {
     sink.lock().unwrap().clone()
 }
 
-/// Fake ntfy on loopback: captures every POST (path + parsed JSON
-/// body) and answers 200 while `healthy` is set, 500 once it is
+/// Fake ntfy on loopback: captures every POST (path, publish headers
+/// and body) and answers 200 while `healthy` is set, 500 once it is
 /// cleared — the "dead channel" dial. The capture happens BEFORE the
 /// status decision, so failed-delivery attempts are visible too.
 async fn spawn_fake_ntfy(healthy: Arc<AtomicBool>) -> (u16, Arc<Mutex<Vec<Captured>>>) {
@@ -299,21 +329,22 @@ async fn spawn_fake_ntfy(healthy: Arc<AtomicBool>) -> (u16, Arc<Mutex<Vec<Captur
     let sink_route = sink.clone();
     let routes = axum::Router::new().route(
         "/test-topic",
-        axum::routing::post(move |uri: axum::http::Uri, body: String| {
-            let sink = sink_route.clone();
-            let healthy = healthy.clone();
-            async move {
-                sink.lock().unwrap().push(Captured {
-                    path: uri.path().to_string(),
-                    json: serde_json::from_str(&body).unwrap_or(serde_json::Value::Null),
-                });
-                if healthy.load(Ordering::Relaxed) {
-                    axum::http::StatusCode::OK
-                } else {
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        axum::routing::post(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: String| {
+                let sink = sink_route.clone();
+                let healthy = healthy.clone();
+                async move {
+                    sink.lock()
+                        .unwrap()
+                        .push(captured_from(uri.path(), &headers, body));
+                    if healthy.load(Ordering::Relaxed) {
+                        axum::http::StatusCode::OK
+                    } else {
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                    }
                 }
-            }
-        }),
+            },
+        ),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -429,18 +460,17 @@ async fn full_arc_down_push_then_recovered_push() {
         assert_eq!(pushes.len(), 1, "exactly ONE push, not one per round");
         let down = &pushes[0];
         assert_eq!(down.path, "/test-topic", "publish endpoint = url/topic");
-        assert_eq!(down.json["topic"], "test-topic");
         assert_eq!(
-            down.json["title"],
-            format!("echoeye {NODE_NAME}: DOWN {target_str}"),
+            down.title.as_deref(),
+            Some(format!("echoeye {NODE_NAME}: DOWN {target_str}").as_str()),
             "title carries node name, direction and target"
         );
-        assert_eq!(down.json["priority"], 4, "down pushes at priority 4");
-        assert_eq!(down.json["tags"], serde_json::json!(["rotating_light"]));
+        assert_eq!(down.priority, Some(4), "down pushes at priority 4");
+        assert_eq!(down.tags, ["rotating_light"]);
         assert!(
-            down.json["message"].as_str().unwrap_or_default().contains("500"),
-            "down body carries the HTTP status, got: {}",
-            down.json["message"]
+            down.message.contains("500"),
+            "down body carries the HTTP status, got: {:?}",
+            down.message
         );
     }
 
@@ -453,8 +483,8 @@ async fn full_arc_down_push_then_recovered_push() {
             let s = snapshot(&sink);
             s.len() == 2
                 && s[1]
-                    .json["title"]
-                    .as_str()
+                    .title
+                    .as_deref()
                     .is_some_and(|t| t.contains("RECOVERED"))
         },
         || push_diag(&sink, &events_path),
@@ -469,11 +499,11 @@ async fn full_arc_down_push_then_recovered_push() {
         let rec = &pushes[1];
         assert_eq!(rec.path, "/test-topic");
         assert_eq!(
-            rec.json["title"],
-            format!("echoeye {NODE_NAME}: RECOVERED {target_str}")
+            rec.title.as_deref(),
+            Some(format!("echoeye {NODE_NAME}: RECOVERED {target_str}").as_str())
         );
-        assert_eq!(rec.json["priority"], 3, "recovered pushes at priority 3");
-        assert_eq!(rec.json["tags"], serde_json::json!(["large_green_circle"]));
+        assert_eq!(rec.priority, Some(3), "recovered pushes at priority 3");
+        assert_eq!(rec.tags, ["large_green_circle"]);
         assert!(
             evs[1].at_ms >= evs[0].at_ms,
             "recovered cannot predate down: {evs:?}"
@@ -636,11 +666,12 @@ async fn dead_channel_keeps_observation_and_delivers_next_event() {
         );
         let attempt = &snapshot(&sink)[0];
         assert!(
-            attempt.json["title"]
-                .as_str()
+            attempt
+                .title
+                .as_deref()
                 .is_some_and(|t| t.contains("DOWN")),
             "the attempted (failed) push was the down one: {:?}",
-            attempt.json
+            attempt
         );
     }
 
@@ -675,8 +706,8 @@ async fn dead_channel_keeps_observation_and_delivers_next_event() {
             let s = snapshot(&sink);
             s.len() == 2
                 && s[1]
-                    .json["title"]
-                    .as_str()
+                    .title
+                    .as_deref()
                     .is_some_and(|t| t.contains("RECOVERED"))
         },
         || push_diag(&sink, &events_path),
@@ -684,13 +715,13 @@ async fn dead_channel_keeps_observation_and_delivers_next_event() {
     .await;
     let pushes = snapshot(&sink);
     assert_eq!(
-        pushes[0].json["title"],
-        format!("echoeye {NODE_NAME}: DOWN {target_str}"),
+        pushes[0].title.as_deref(),
+        Some(format!("echoeye {NODE_NAME}: DOWN {target_str}").as_str()),
         "the first POST stays the old down attempt — no resend, no reorder"
     );
     assert_eq!(
-        pushes[1].json["title"],
-        format!("echoeye {NODE_NAME}: RECOVERED {target_str}")
+        pushes[1].title.as_deref(),
+        Some(format!("echoeye {NODE_NAME}: RECOVERED {target_str}").as_str())
     );
     assert_eq!(
         read_events(&events_path).len(),
@@ -861,7 +892,7 @@ async fn two_checks_fan_out_four_pushes_with_node_and_target() {
 
     let mut titles: Vec<String> = snapshot(&sink)
         .iter()
-        .map(|c| c.json["title"].as_str().unwrap_or_default().to_string())
+        .map(|c| c.title.clone().unwrap_or_default())
         .collect();
     titles.sort();
     let mut expected = vec![
@@ -875,11 +906,9 @@ async fn two_checks_fan_out_four_pushes_with_node_and_target() {
 
     // Priority follows the direction in every single push.
     for c in snapshot(&sink) {
-        let is_down = c.json["title"]
-            .as_str()
-            .is_some_and(|t| t.contains("DOWN"));
+        let is_down = c.title.as_deref().is_some_and(|t| t.contains("DOWN"));
         let want = if is_down { 4 } else { 3 };
-        assert_eq!(c.json["priority"], want, "direction/priority mismatch: {:?}", c.json);
+        assert_eq!(c.priority, Some(want), "direction/priority mismatch: {:?}", c);
     }
 
     // And the durable history agrees: four events, all four targets.

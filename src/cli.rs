@@ -744,27 +744,58 @@ mod tests {
 
     // ---------- M4.1-b: ntfy wiring + ntfy-test CLI ----------
 
+    /// What the fake ntfy captured (header publish form): request
+    /// path + `Title`/`Priority`/`Tags` headers + plain-text body.
+    #[derive(Debug, Clone)]
+    struct Captured {
+        path: String,
+        title: Option<String>,
+        priority: Option<u8>,
+        tags: Vec<String>,
+        message: String,
+    }
+
+    /// Decode one header value as UTF-8 (to_str rejects the "—" of a
+    /// parent-suffixed title as non-ASCII).
+    fn header_str(h: &axum::http::HeaderMap, name: &str) -> Option<String> {
+        h.get(name).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+    }
+
     /// Minimal fake ntfy (real axum on loopback), same shape as the
-    /// harness in ntfy.rs: capture (path, decoded JSON body) of every
+    /// harness in ntfy.rs: capture (path, headers, body) of every
     /// POST on the topic route.
     async fn spawn_fake_ntfy(
         status: axum::http::StatusCode,
-    ) -> (u16, Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>) {
-        let sink: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>> =
+    ) -> (u16, Arc<std::sync::Mutex<Vec<Captured>>>) {
+        let sink: Arc<std::sync::Mutex<Vec<Captured>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink_route = sink.clone();
         let routes = axum::Router::new().route(
             "/test-topic",
-            axum::routing::post(move |uri: axum::http::Uri, body: String| {
-                let sink = sink_route.clone();
-                async move {
-                    sink.lock().unwrap().push((
-                        uri.path().to_string(),
-                        serde_json::from_str(&body).unwrap_or(serde_json::Value::Null),
-                    ));
-                    status
-                }
-            }),
+            axum::routing::post(
+                move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: String| {
+                    let sink = sink_route.clone();
+                    async move {
+                        sink.lock().unwrap().push(Captured {
+                            path: uri.path().to_string(),
+                            title: header_str(&headers, "title"),
+                            priority: header_str(&headers, "priority")
+                                .and_then(|v| v.parse().ok()),
+                            tags: header_str(&headers, "tags")
+                                .map(|v| {
+                                    v.split(',')
+                                        .map(str::trim)
+                                        .filter(|t| !t.is_empty())
+                                        .map(str::to_string)
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            message: body,
+                        });
+                        status
+                    }
+                },
+            ),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -884,9 +915,9 @@ mod tests {
         }
         wait_for(|| !sink.lock().unwrap().is_empty()).await;
         let got = { sink.lock().unwrap().pop().unwrap() };
-        assert_eq!(got.0, "/test-topic", "the NETWORK channel's endpoint");
-        assert_eq!(got.1["title"], "echoeye n1: RECOVERED site:x");
-        assert_eq!(got.1["priority"], 3);
+        assert_eq!(got.path, "/test-topic", "the NETWORK channel's endpoint");
+        assert_eq!(got.title.as_deref(), Some("echoeye n1: RECOVERED site:x"));
+        assert_eq!(got.priority, Some(3));
     }
 
     #[tokio::test]
@@ -920,8 +951,8 @@ mod tests {
         }
         wait_for(|| !sink1.lock().unwrap().is_empty()).await;
         let got = { sink1.lock().unwrap().pop().unwrap() };
-        assert_eq!(got.0, "/test-topic");
-        assert_eq!(got.1["title"], "echoeye n1: DOWN site:x");
+        assert_eq!(got.path, "/test-topic");
+        assert_eq!(got.title.as_deref(), Some("echoeye n1: DOWN site:x"));
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         assert!(
             sink2.lock().unwrap().is_empty(),
@@ -958,8 +989,8 @@ mod tests {
         wait_for(|| !sink.lock().unwrap().is_empty()).await;
         let down = { sink.lock().unwrap().pop().unwrap() };
         assert_eq!(
-            down.1["title"],
-            "echoeye n1: DOWN site:x — parent d1337",
+            down.title.as_deref(),
+            Some("echoeye n1: DOWN site:x — parent d1337"),
             "push from a CHILD carries the parent routing hint"
         );
 
@@ -972,8 +1003,8 @@ mod tests {
         wait_for(|| !sink.lock().unwrap().is_empty()).await;
         let rec_ev = { sink.lock().unwrap().pop().unwrap() };
         assert_eq!(
-            rec_ev.1["title"],
-            "echoeye n1: RECOVERED site:x",
+            rec_ev.title.as_deref(),
+            Some("echoeye n1: RECOVERED site:x"),
             "the parent never self-references in its own title"
         );
     }
@@ -1001,11 +1032,11 @@ mod tests {
         }
         wait_for(|| !sink.lock().unwrap().is_empty()).await;
         let got = { sink.lock().unwrap().pop().unwrap() };
-        assert_eq!(got.0, "/test-topic");
-        assert_eq!(got.1["title"], "echoeye n1: DOWN site:x");
-        assert_eq!(got.1["priority"], 4);
-        assert_eq!(got.1["tags"], serde_json::json!(["rotating_light"]));
-        assert_eq!(got.1["message"], "HTTP 500");
+        assert_eq!(got.path, "/test-topic");
+        assert_eq!(got.title.as_deref(), Some("echoeye n1: DOWN site:x"));
+        assert_eq!(got.priority, Some(4));
+        assert_eq!(got.tags, ["rotating_light"]);
+        assert_eq!(got.message, "HTTP 500");
     }
 
     #[tokio::test]
@@ -1054,8 +1085,8 @@ mod tests {
             .expect("the cached network channel answers the check");
         wait_for(|| !sink.lock().unwrap().is_empty()).await;
         let got = { sink.lock().unwrap().pop().unwrap() };
-        assert_eq!(got.0, "/test-topic", "push went through the CACHED channel");
-        assert_eq!(got.1["title"], "echoeye test from n1");
+        assert_eq!(got.path, "/test-topic", "push went through the CACHED channel");
+        assert_eq!(got.title.as_deref(), Some("echoeye test from n1"));
     }
 
     // ---------- M4.4: channel-set / channel-clear CLI ----------
@@ -1195,14 +1226,19 @@ mod tests {
             .expect("2xx from ntfy => Ok (exit 0)");
         wait_for(|| !sink.lock().unwrap().is_empty()).await;
         let got = { sink.lock().unwrap().pop().unwrap() };
-        assert_eq!(got.0, "/test-topic");
-        assert_eq!(got.1["title"], "echoeye test from n1");
+        assert_eq!(got.path, "/test-topic");
+        assert_eq!(got.title.as_deref(), Some("echoeye test from n1"));
         assert!(
-            got.1["message"].as_str().unwrap().contains("node n1"),
-            "body must carry the node name: {}",
-            got.1["message"]
+            got.message.contains("node n1"),
+            "body must carry the node name: {:?}",
+            got.message
         );
-        assert_eq!(got.1["priority"], 3, "channel check, not an alarm");
+        assert_eq!(got.priority, Some(3), "channel check, not an alarm");
+        assert!(
+            got.tags.is_empty(),
+            "the channel check carries no siren tags: {:?}",
+            got.tags
+        );
     }
 
     #[tokio::test]

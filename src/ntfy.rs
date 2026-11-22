@@ -12,10 +12,11 @@
 //! * sequential sends give natural backpressure against a slow ntfy
 //!   server (rare events + 5s timeout cannot pile up meaningfully).
 //!
-//! Publishing uses the ntfy JSON form: `POST {url}/{topic}` with
-//! `{"topic","title","message","priority","tags"}` (the `topic` field
-//! repeats the path segment — both spell the same destination, and the
-//! JSON body keeps the payload self-describing in captures/logs).
+//! Publishing uses the classic ntfy HEADER form: `POST {url}/{topic}`
+//! with `Title`/`Priority`/`Tags` headers and the plain-text message
+//! as the body. NOT the JSON-publish form: push.triplethall.ru answers
+//! 200 to a JSON body but publishes the raw JSON dump as the message
+//! (probe 20.11) — the header form works on every server version.
 //!
 //! Zero new dependencies: reqwest (json + rustls-tls) and tokio are
 //! already in the tree for gossip and probes.
@@ -125,16 +126,6 @@ pub fn tags_for(ev: &Event) -> &'static [&'static str] {
     }
 }
 
-/// JSON publish body (ntfy "publish as JSON" form).
-#[derive(Serialize)]
-struct NtfyJson<'a> {
-    topic: &'a str,
-    title: &'a str,
-    message: &'a str,
-    priority: u8,
-    tags: &'a [&'a str],
-}
-
 /// One shared client for all pushes of a forwarder (connection reuse
 /// across events; each push still bounded by [`SEND_TIMEOUT_SECS`]).
 pub fn client() -> reqwest::Client {
@@ -144,7 +135,11 @@ pub fn client() -> reqwest::Client {
         .expect("reqwest client")
 }
 
-/// POST one notification as JSON to `{url}/{topic}`. Any transport
+/// POST one notification to `{url}/{topic}` in the classic header
+/// form: `Title`/`Priority`/`Tags` headers + the plain-text UTF-8
+/// body. NO JSON-publish: push.triplethall.ru answers 200 to a JSON
+/// body but publishes the raw dump as the message (probe 20.11), the
+/// header form works on every ntfy server version. Any transport
 /// error or non-2xx status is an `Err` for the caller to warn about —
 /// send never panics, the channel must not take the node down.
 pub async fn send(
@@ -156,10 +151,18 @@ pub async fn send(
     body: &str,
     tags: &[&str],
 ) -> Result<()> {
-    let payload = NtfyJson { topic, title, message: body, priority, tags };
-    let resp = client
+    // Header values carry the title as UTF-8 "obs-text" (the em dash
+    // of the parent suffix): the http crate passes bytes >= 0x80
+    // through, ntfy (Go) reads them back as UTF-8.
+    let mut req = client
         .post(endpoint(url, topic))
-        .json(&payload)
+        .header("Title", title)
+        .header("Priority", priority.to_string())
+        .body(body.to_string());
+    if !tags.is_empty() {
+        req = req.header("Tags", tags.join(","));
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| anyhow::anyhow!("ntfy POST to {url} failed: {e}"))?;
@@ -289,11 +292,42 @@ mod tests {
 
     // ---- send against a fake ntfy (real axum on loopback) ----
 
-    /// What the fake ntfy captured: request path + decoded JSON body.
+    /// What the fake ntfy captured: request path + publish metadata
+    /// decoded from the `Title`/`Priority`/`Tags` headers + the
+    /// plain-text body (header-form twin of the old JSON asserts).
     #[derive(Debug, Clone)]
     struct Captured {
         path: String,
-        json: serde_json::Value,
+        title: Option<String>,
+        priority: Option<u8>,
+        tags: Vec<String>,
+        message: String,
+    }
+
+    /// Decode one header value as UTF-8: `to_str` rejects non-ASCII
+    /// obs-text such as the "—" of a parent-suffixed title.
+    fn header_str(h: &axum::http::HeaderMap, name: &str) -> Option<String> {
+        h.get(name).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+    }
+
+    /// HeaderMap → one captured push (priority parsed, tags split from
+    /// the CSV header, empty/absent fields stay None/empty).
+    fn captured_from(path: &str, headers: &axum::http::HeaderMap, body: String) -> Captured {
+        Captured {
+            path: path.to_string(),
+            title: header_str(headers, "title"),
+            priority: header_str(headers, "priority").and_then(|v| v.parse().ok()),
+            tags: header_str(headers, "tags")
+                .map(|v| {
+                    v.split(',')
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            message: body,
+        }
     }
 
     async fn spawn_fake_ntfy(status: axum::http::StatusCode) -> (u16, Arc<Mutex<Vec<Captured>>>) {
@@ -301,16 +335,17 @@ mod tests {
         let sink_route = sink.clone();
         let routes = axum::Router::new().route(
             "/test-topic",
-            axum::routing::post(move |uri: axum::http::Uri, body: String| {
-                let sink = sink_route.clone();
-                async move {
-                    sink.lock().unwrap().push(Captured {
-                        path: uri.path().to_string(),
-                        json: serde_json::from_str(&body).unwrap_or(serde_json::Value::Null),
-                    });
-                    status
-                }
-            }),
+            axum::routing::post(
+                move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: String| {
+                    let sink = sink_route.clone();
+                    async move {
+                        sink.lock()
+                            .unwrap()
+                            .push(captured_from(uri.path(), &headers, body));
+                        status
+                    }
+                },
+            ),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -339,7 +374,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_posts_json_to_topic_endpoint() {
+    async fn send_posts_headers_to_topic_endpoint() {
         let (port, sink) = spawn_fake_ntfy(axum::http::StatusCode::OK).await;
         let cfg = fake_cfg(port);
         let client = client();
@@ -350,12 +385,11 @@ mod tests {
         let got = sink.lock().unwrap().pop().unwrap();
         // Path: {url}/{topic}, nothing else.
         assert_eq!(got.path, "/test-topic");
-        // JSON publish form: topic/title/message/priority/tags.
-        assert_eq!(got.json["topic"], "test-topic");
-        assert_eq!(got.json["title"], "echoeye d1: DOWN site:x");
-        assert_eq!(got.json["message"], "HTTP 500");
-        assert_eq!(got.json["priority"], 4);
-        assert_eq!(got.json["tags"], serde_json::json!(["rotating_light"]));
+        // Header publish form: Title/Priority/Tags headers + plain body.
+        assert_eq!(got.title.as_deref(), Some("echoeye d1: DOWN site:x"));
+        assert_eq!(got.priority, Some(4));
+        assert_eq!(got.tags, ["rotating_light"]);
+        assert_eq!(got.message, "HTTP 500");
     }
 
     #[tokio::test]
@@ -385,12 +419,12 @@ mod tests {
             let recovered = all.pop().unwrap();
             (all.pop().unwrap(), recovered)
         };
-        assert_eq!(down.json["title"], "echoeye d1337: DOWN site:importmath");
-        assert_eq!(down.json["priority"], 4);
-        assert_eq!(down.json["tags"], serde_json::json!(["rotating_light"]));
-        assert_eq!(recovered.json["title"], "echoeye d1337: RECOVERED site:importmath");
-        assert_eq!(recovered.json["priority"], 3);
-        assert_eq!(recovered.json["tags"], serde_json::json!(["large_green_circle"]));
+        assert_eq!(down.title.as_deref(), Some("echoeye d1337: DOWN site:importmath"));
+        assert_eq!(down.priority, Some(4));
+        assert_eq!(down.tags, ["rotating_light"]);
+        assert_eq!(recovered.title.as_deref(), Some("echoeye d1337: RECOVERED site:importmath"));
+        assert_eq!(recovered.priority, Some(3));
+        assert_eq!(recovered.tags, ["large_green_circle"]);
 
         // Dropping the tap ends the forwarder task cleanly.
         drop(tx);

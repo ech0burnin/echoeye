@@ -161,11 +161,41 @@ async fn flippable_http(l: TcpListener, flag: Arc<AtomicBool>) {
     }
 }
 
-/// What the fake ntfy captured: request path + decoded JSON body.
+/// What the fake ntfy captured (header publish form): request path +
+/// `Title`/`Priority`/`Tags` headers + the plain-text body.
 #[derive(Debug, Clone)]
 struct Captured {
     path: String,
-    json: serde_json::Value,
+    title: Option<String>,
+    priority: Option<u8>,
+    tags: Vec<String>,
+    message: String,
+}
+
+/// Decode one header value as UTF-8: `to_str` rejects non-ASCII
+/// obs-text such as the "—" of a parent-suffixed title.
+fn header_str(h: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    h.get(name).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+}
+
+/// HeaderMap → one captured push (priority parsed, tags split from
+/// the CSV header, absent fields stay None/empty).
+fn captured_from(path: &str, headers: &axum::http::HeaderMap, body: String) -> Captured {
+    Captured {
+        path: path.to_string(),
+        title: header_str(headers, "title"),
+        priority: header_str(headers, "priority").and_then(|v| v.parse().ok()),
+        tags: header_str(headers, "tags")
+            .map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        message: body,
+    }
 }
 
 fn snapshot(sink: &Arc<Mutex<Vec<Captured>>>) -> Vec<Captured> {
@@ -185,39 +215,41 @@ async fn spawn_fake_ntfy(healthy: Arc<AtomicBool>) -> (u16, Arc<Mutex<Vec<Captur
     let routes = axum::Router::new()
         .route(
             "/test-topic",
-            axum::routing::post(move |uri: axum::http::Uri, body: String| {
-                let sink = sink_a.clone();
-                let healthy = healthy_a.clone();
-                async move {
-                    sink.lock().unwrap().push(Captured {
-                        path: uri.path().to_string(),
-                        json: serde_json::from_str(&body).unwrap_or(serde_json::Value::Null),
-                    });
-                    if healthy.load(Ordering::Relaxed) {
-                        axum::http::StatusCode::OK
-                    } else {
-                        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            axum::routing::post(
+                move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: String| {
+                    let sink = sink_a.clone();
+                    let healthy = healthy_a.clone();
+                    async move {
+                        sink.lock()
+                            .unwrap()
+                            .push(captured_from(uri.path(), &headers, body));
+                        if healthy.load(Ordering::Relaxed) {
+                            axum::http::StatusCode::OK
+                        } else {
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                        }
                     }
-                }
-            }),
+                },
+            ),
         )
         .route(
             "/test-topic-2",
-            axum::routing::post(move |uri: axum::http::Uri, body: String| {
-                let sink = sink_b.clone();
-                let healthy = healthy_b.clone();
-                async move {
-                    sink.lock().unwrap().push(Captured {
-                        path: uri.path().to_string(),
-                        json: serde_json::from_str(&body).unwrap_or(serde_json::Value::Null),
-                    });
-                    if healthy.load(Ordering::Relaxed) {
-                        axum::http::StatusCode::OK
-                    } else {
-                        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            axum::routing::post(
+                move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: String| {
+                    let sink = sink_b.clone();
+                    let healthy = healthy_b.clone();
+                    async move {
+                        sink.lock()
+                            .unwrap()
+                            .push(captured_from(uri.path(), &headers, body));
+                        if healthy.load(Ordering::Relaxed) {
+                            axum::http::StatusCode::OK
+                        } else {
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                        }
                     }
-                }
-            }),
+                },
+            ),
         );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -605,26 +637,28 @@ async fn channel_set_on_parent_spreads_and_subordinate_pushes_with_parent_title(
         );
         let sub = pushes
             .iter()
-            .find(|p| p.json["title"]
-                .as_str()
-                .is_some_and(|t| t.starts_with("echoeye n2:")))
+            .find(|p| p.title.as_deref().is_some_and(|t| t.starts_with("echoeye n2:")))
             .expect("the subordinate pushed");
         assert_eq!(
-            sub.json["title"],
-            format!("echoeye n2: DOWN {TARGET_STR} — parent {PARENT_NAME}"),
+            sub.title.as_deref(),
+            Some(format!("echoeye n2: DOWN {TARGET_STR} — parent {PARENT_NAME}").as_str()),
             "the subordinate's title carries the parent routing hint"
         );
-        assert_eq!(sub.json["topic"], NET_TOPIC);
-        assert_eq!(sub.json["priority"], 4, "down pushes at priority 4");
+        assert_eq!(sub.path, format!("/{NET_TOPIC}"));
+        assert_eq!(sub.priority, Some(4), "down pushes at priority 4");
+        assert_eq!(sub.tags, ["rotating_light"], "confirmed down keeps the siren tag");
+        assert!(
+            sub.message.contains("500"),
+            "down body carries the failure detail: {:?}",
+            sub.message
+        );
         let par = pushes
             .iter()
-            .find(|p| p.json["title"]
-                .as_str()
-                .is_some_and(|t| t.starts_with("echoeye n1:")))
+            .find(|p| p.title.as_deref().is_some_and(|t| t.starts_with("echoeye n1:")))
             .expect("the parent pushed its own observation too");
         assert_eq!(
-            par.json["title"],
-            format!("echoeye n1: DOWN {TARGET_STR}"),
+            par.title.as_deref(),
+            Some(format!("echoeye n1: DOWN {TARGET_STR}").as_str()),
             "a parent never titles itself as its own parent"
         );
     }
@@ -799,28 +833,23 @@ async fn local_ntfy_section_on_subordinate_overrides_the_network_channel() {
         let pushes = snapshot(&sink);
         let sub = pushes
             .iter()
-            .find(|p| p.json["title"]
-                .as_str()
-                .is_some_and(|t| t.starts_with("echoeye n2:")))
+            .find(|p| p.title.as_deref().is_some_and(|t| t.starts_with("echoeye n2:")))
             .expect("the subordinate pushed");
         assert_eq!(
             sub.path,
             format!("/{LOCAL_TOPIC}"),
             "local [ntfy] must beat the network channel: {sub:?}"
         );
-        assert_eq!(sub.json["topic"], LOCAL_TOPIC);
         assert!(
-            sub.json["title"]
-                .as_str()
+            sub.title
+                .as_deref()
                 .is_some_and(|t| t.ends_with(&format!("— parent {PARENT_NAME}"))),
             "the override changes WHERE, not the parent hint: {:?}",
-            sub.json["title"]
+            sub.title
         );
         let par = pushes
             .iter()
-            .find(|p| p.json["title"]
-                .as_str()
-                .is_some_and(|t| t.starts_with("echoeye n1:")))
+            .find(|p| p.title.as_deref().is_some_and(|t| t.starts_with("echoeye n1:")))
             .expect("the parent pushed too");
         assert_eq!(
             par.path,
