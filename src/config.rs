@@ -21,6 +21,8 @@ pub const DEFAULT_DOCKER_CHECK_INTERVAL_SECS: u64 = 60;
 /// in the event recorder (flap protection). The recorder clamps to >= 1
 /// (0 in the config means "down on the first miss", there is no "off").
 pub const DEFAULT_FLAP_FAIL_THRESHOLD: u32 = 3;
+/// M6: default bind address of the web UI listener (loopback).
+pub const DEFAULT_WEBUI_LISTEN: &str = "127.0.0.1:8686";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +61,12 @@ pub struct NetworkConfig {
     /// part of the admin hash — each node pushes (or not) on its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ntfy: Option<crate::ntfy::NtfySection>,
+    /// M6: web UI listener tuning (`[webui]`). Absent = defaults
+    /// (loopback, see [`WebUiSection`]). Local-node tuning exactly like
+    /// `[ntfy]`: gossip merges never touch it and it is NOT part of the
+    /// admin hash — each node binds its own web UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webui: Option<WebUiSection>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +122,23 @@ fn default_flap_fail_threshold() -> u32 {
 pub struct AuthSection {
     /// Shared network secret for HMAC-based periodic tokens.
     pub network_secret: String,
+}
+
+/// M6: web UI (`webui.rs`) listener knobs, `[webui]` section. Strict
+/// like every other section (unknown fields are an error). Absent
+/// section = defaults; the web UI is ALWAYS on (loopback by default) —
+/// an explicit section is only needed to rebind (e.g. `0.0.0.0:8686`
+/// for LAN access, an operator's conscious choice).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebUiSection {
+    /// Bind address, `host:port`.
+    #[serde(default = "default_webui_listen")]
+    pub listen: String,
+}
+
+fn default_webui_listen() -> String {
+    DEFAULT_WEBUI_LISTEN.to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +287,9 @@ impl NetworkConfig {
             // M4.1: init deliberately does NOT create an [ntfy] section —
             // the push channel is opt-in, the operator adds it by hand.
             ntfy: None,
+            // M6: same for [webui] — absent section means "defaults"
+            // (loopback 127.0.0.1:8686), nothing to write into the file.
+            webui: None,
         };
         cfg.recompute_hash();
         cfg
@@ -270,6 +298,16 @@ impl NetworkConfig {
     /// Recompute the canonical admin hash from current content.
     pub fn recompute_hash(&mut self) {
         self.content_hash = admin_hash(self.revision, &self.nodes, &self.edges);
+    }
+
+    /// M6: effective web UI listen address (`host:port`) — explicit
+    /// `[webui] listen` or the loopback default when the section is
+    /// absent.
+    pub fn webui_listen(&self) -> &str {
+        self.webui
+            .as_ref()
+            .map(|w| w.listen.as_str())
+            .unwrap_or(DEFAULT_WEBUI_LISTEN)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -304,6 +342,33 @@ mod tests {
         assert_eq!(cfg.content_hash, loaded.content_hash);
         assert_eq!(cfg.nodes.len(), loaded.nodes.len());
         assert_eq!(cfg.self_name, loaded.self_name);
+    }
+
+    // ---------- M6: [webui] section ----------
+
+    #[test]
+    fn webui_section_defaults_parse_and_reject_unknown() {
+        // absent section = None, effective listen = loopback default
+        let cfg = NetworkConfig::bootstrap("s".into(), "n1".into());
+        assert!(cfg.webui.is_none(), "bootstrap must not write [webui]");
+        assert_eq!(cfg.webui_listen(), DEFAULT_WEBUI_LISTEN);
+
+        // explicit rebind roundtrips through TOML
+        let mut cfg = NetworkConfig::bootstrap("s".into(), "n1".into());
+        cfg.webui = Some(WebUiSection { listen: "0.0.0.0:9000".into() });
+        let dir = std::env::temp_dir().join("em-m6-config");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("network.toml");
+        cfg.save(&path).unwrap();
+        let loaded = NetworkConfig::load(&path).unwrap();
+        assert_eq!(loaded.webui_listen(), "0.0.0.0:9000");
+
+        // [webui] parses from raw TOML; unknown fields are rejected (strict)
+        let base = "revision = 1\ncontent-hash = \"x\"\nself_id = 1\nself_name = \"n\"\n[net]\nlisten_port = 8687\n[auth]\nnetwork_secret = \"s\"\n";
+        let parsed: NetworkConfig =
+            toml::from_str(&format!("{base}\n[webui]\nlisten = \"127.0.0.1:9999\"\n")).unwrap();
+        assert_eq!(parsed.webui_listen(), "127.0.0.1:9999");
+        assert!(toml::from_str::<NetworkConfig>(&format!("{base}\n[webui]\nport = 1\n")).is_err());
     }
 
     #[test]

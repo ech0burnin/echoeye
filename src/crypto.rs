@@ -38,6 +38,21 @@ pub fn random_hex(n_bytes: usize) -> String {
     hex::encode(buf)
 }
 
+/// M6: constant-time equality for shared secrets (web UI login).
+/// Branchless byte fold; only the LENGTH may leak (the caller compares
+/// two same-kind strings — a typed secret vs the configured one — so
+/// the length is not secret material).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -105,5 +120,14 @@ mod tests {
         let kp = KeyPair::generate();
         assert_eq!(kp.secret_hex.len(), 64);
         assert_eq!(kp.public_hex.len(), 64);
+    }
+
+    #[test]
+    fn constant_time_eq_basics() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(constant_time_eq(b"", b""));
     }
 }

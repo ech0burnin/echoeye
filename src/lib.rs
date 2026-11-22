@@ -18,3 +18,4 @@ pub mod sitereport;
 pub mod sshmatrix;
 pub mod transport;
 pub mod tunnel;
+pub mod webui;

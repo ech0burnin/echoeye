@@ -196,6 +196,22 @@ pub async fn run(dir: &str) -> Result<()> {
         });
     }
 
+    // M6: web UI on its own listener ([webui] listen, default loopback
+    // 127.0.0.1:8686) — cookie-session login + embedded assets, see
+    // webui.rs. The /ui routes are ALSO merged into the mesh router
+    // (transport::router), so a browser bounced to the parent by the "/"
+    // compass finds the login page there as well. A bind failure (port
+    // busy) only warns: monitoring outranks the dashboard.
+    {
+        let listen = cfg.webui_listen().to_string();
+        let st = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::webui::serve(st, &listen).await {
+                tracing::warn!(error = %e, "webui listener stopped");
+            }
+        });
+    }
+
     transport::serve(state, cfg.net.listen_port).await
 }
 

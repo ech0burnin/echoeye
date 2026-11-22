@@ -1029,7 +1029,11 @@ pub fn router(state: Arc<NodeState>) -> Router {
                 auth_middleware,
             )),
         )
-        .with_state(state)
+        // M6: web UI routes on the mesh port too (a browser bounced here
+        // by the "/" compass finds the login page); the X-Em-Token wire
+        // routes above are untouched.
+        .with_state(state.clone())
+        .merge(crate::webui::router(state))
 }
 
 pub async fn serve(state: Arc<NodeState>, port: u16) -> anyhow::Result<()> {
