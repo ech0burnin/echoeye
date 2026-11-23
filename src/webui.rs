@@ -16,7 +16,7 @@
 //! (default `127.0.0.1:8686`) with a bare-`/` → `/ui/` redirect.
 
 use crate::channels::{mask_topic, ChannelState, DeliveryChannel};
-use crate::checks::{chrono_pseudo::Ts, SiteProbe};
+use crate::checks::{chrono_pseudo::Ts, HttpCheckSpec, SiteProbe};
 use crate::config::EdgeEntry;
 use crate::crypto;
 use crate::docker::DockerProbe;
@@ -29,7 +29,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
-    routing::get,
+    routing::{get, put},
     Json, Router,
 };
 use hmac::{Hmac, Mac};
@@ -124,11 +124,19 @@ fn verify_session(secret: &str, salt: &str, presented: &str) -> bool {
 // ---------- webui state ----------
 
 /// Per-start web UI state: the owning node (secret lives in its config),
-/// the random session salt and the login rate-limit ladder.
+/// the random session salt, the login rate-limit ladder and the M6-c
+/// CRUD plumbing: a short-timeout HTTP client plus the loopback address
+/// of THIS process's mesh API (the channel proxy posts to the real
+/// wire route, see [`proxy_wire`]).
 pub struct WebUi {
     pub node: Arc<NodeState>,
     salt: String,
     gate: Mutex<LoginGate>,
+    /// Loopback `host:port` of this process's mesh listener
+    /// (`net.listen_port` by default; tests inject their ephemeral
+    /// router via [`router_with_wire`]).
+    wire_addr: String,
+    http: reqwest::Client,
 }
 
 #[derive(Default)]
@@ -152,10 +160,20 @@ impl LoginGate {
 
 impl WebUi {
     pub fn new(node: Arc<NodeState>) -> Self {
+        let wire_addr = format!("127.0.0.1:{}", node.cfg.read().unwrap().net.listen_port);
+        Self::with_wire(node, wire_addr)
+    }
+
+    fn with_wire(node: Arc<NodeState>, wire_addr: String) -> Self {
         Self {
             node,
             salt: crypto::random_hex(16),
             gate: Mutex::new(LoginGate::default()),
+            wire_addr,
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .expect("reqwest client"),
         }
     }
 
@@ -378,6 +396,11 @@ struct UiState {
     seen: Vec<SeenEntry>,
     units: Vec<UnitStatus>,
     docker: Vec<DockerProbe>,
+    /// M6-c: THIS node's local `[[checks]]` specs (checks are not
+    /// gossip-replicated — read from the live config, not the snapshot)
+    /// so the dashboard can render the CRUD forms and the "applies on
+    /// this node" list.
+    checks: Vec<HttpCheckSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
     channels: Option<UiChannels>,
 }
@@ -429,6 +452,7 @@ async fn ui_state(State(web): State<Arc<WebUi>>) -> Response {
         seen: snap.seen,
         units: snap.units,
         docker: snap.docker,
+        checks: web.node.cfg.read().unwrap().checks.clone(),
         channels: mask_channels(snap.channels),
     })
 }
@@ -487,6 +511,164 @@ async fn ui_events(
     api_json(json!({ "events": events, "dropped": dropped }))
 }
 
+// ---------- stage c: CRUD (channels proxy + local checks) ----------
+
+/// One proxied call to THIS process's mesh wire API (`/api/channel`).
+///
+/// The conductor's proxy pattern (M6-c risk 1): the browser
+/// authenticates ONLY with the cookie session — no double auth. Inside,
+/// the server mints a real `X-Em-Token` (`crypto::token_now`, the same
+/// 30s-period HMAC the nodes use) plus `X-Em-Node` and calls the
+/// loopback wire route, so the token and the network secret never
+/// leave the process.
+///
+/// Replies pass through status-first: a non-2xx (the parent gate's 409
+/// "must run on the parent node") keeps its status and explanation
+/// text verbatim. A 2xx body is a `ChannelState` carrying the FULL
+/// topic — that is re-serialized through [`mask_channels`] before it
+/// reaches the browser: the full topic is never UI-visible, replacing
+/// a channel means typing it again in full.
+async fn proxy_wire(web: &WebUi, method: reqwest::Method, body: Option<serde_json::Value>) -> Response {
+    let secret = web.secret();
+    let self_id = web.node.cfg.read().unwrap().self_id;
+    let url = format!("http://{}/api/channel", web.wire_addr);
+    let mut req = web
+        .http
+        .request(method, &url)
+        .header("X-Em-Token", crypto::token_now(&secret))
+        .header("X-Em-Node", self_id.to_string());
+    if let Some(v) = &body {
+        req = req.json(v);
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            if status.is_success() {
+                match resp.json::<ChannelState>().await {
+                    Ok(st) => api_json(json!({
+                        "ok": true,
+                        "channels": mask_channels(Some(st)),
+                    })),
+                    Err(e) => (
+                        StatusCode::BAD_GATEWAY,
+                        format!("mesh API reply not understood: {e}"),
+                    )
+                        .into_response(),
+                }
+            } else {
+                // the wire route's own status + text, verbatim (409
+                // non-parent and friends)
+                let text = resp.text().await.unwrap_or_default();
+                let code =
+                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+                (code, text).into_response()
+            }
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            format!("mesh API unreachable at {}: {e}", web.wire_addr),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/ui/channel` (cookie session): install/replace the
+/// mesh-wide delivery channel. Proxied to the parent-only wire route:
+/// on the parent → 200 with the masked channel state at version+1; on
+/// a non-parent → the wire 409 and its explanation text.
+async fn ui_channel_set(
+    State(web): State<Arc<WebUi>>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    proxy_wire(&web, reqwest::Method::POST, Some(body)).await
+}
+
+/// `DELETE /api/ui/channel` (cookie session): alerts off for the whole
+/// mesh — `channel: None` at version+1, proxied like the set.
+async fn ui_channel_clear(State(web): State<Arc<WebUi>>) -> Response {
+    proxy_wire(&web, reqwest::Method::DELETE, None).await
+}
+
+/// Reply payload of the check CRUD routes: the resulting local spec
+/// list, so the UI can re-render its forms from one round trip.
+fn checks_reply(node: &NodeState) -> Response {
+    let checks = node.cfg.read().unwrap().checks.clone();
+    api_json(json!({ "ok": true, "checks": checks }))
+}
+
+/// `PUT /api/ui/checks` (cookie session): upsert ONE check in the
+/// LOCAL `[[checks]]` table of THIS node (a spec with the same name is
+/// replaced). Checks are not gossip-replicated — `merge_into` adopts
+/// only nodes+edges — so the edit is local BY DESIGN (PLAN M6-c,
+/// mesh-CRUD is a separate milestone). The edit persists to
+/// network.toml (`persist_path`, atomic tmp+rename) and the check
+/// engine restarts on the new spec set right away
+/// ([`crate::cli::restart_check_engine`]) — no daemon restart.
+///
+/// Deliberately NO revision bump: `checks` is runtime-observability
+/// data, not admin content (same class as edge latencies and `units`,
+/// see config.rs) — checks are not part of `admin_hash`, and a bump
+/// would fork the admin hash against peers and could clobber a
+/// concurrent node/edge edit in the revision race (`adopt` wins
+/// wholesale). The edit is invisible to gossip, exactly as intended.
+async fn ui_check_put(State(web): State<Arc<WebUi>>, Json(spec): Json<HttpCheckSpec>) -> Response {
+    let name = spec.name.trim().to_string();
+    let url_ok = spec.url.starts_with("http://") || spec.url.starts_with("https://");
+    if name.is_empty() || !url_ok {
+        return (
+            StatusCode::BAD_REQUEST,
+            "check needs a non-empty name and an http:// or https:// url",
+        )
+            .into_response();
+    }
+    let mut spec = spec;
+    spec.name = name;
+    {
+        let mut g = web.node.cfg.write().unwrap();
+        match g.checks.iter_mut().find(|c| c.name == spec.name) {
+            Some(slot) => *slot = spec.clone(), // upsert: replace in place
+            None => g.checks.push(spec.clone()),
+        }
+    }
+    web.node.persist();
+    crate::cli::restart_check_engine(&web.node);
+    tracing::info!(check = %spec.name, "check upserted via webui (local [[checks]], engine restarted)");
+    checks_reply(&web.node)
+}
+
+#[derive(Deserialize)]
+struct CheckNameQuery {
+    name: String,
+}
+
+/// `DELETE /api/ui/checks?name=X` (cookie session): remove one check
+/// from the LOCAL `[[checks]]` table, persist, restart the engine on
+/// the remaining specs and drop the check's rows from the shared
+/// probe table so it disappears from the dashboard at once (a peer
+/// still running the same check legitimately re-adds ITS row on the
+/// next gossip round — the check still exists elsewhere).
+async fn ui_check_delete(
+    State(web): State<Arc<WebUi>>,
+    Query(q): Query<CheckNameQuery>,
+) -> Response {
+    let name = q.name.trim().to_string();
+    let removed = {
+        let mut g = web.node.cfg.write().unwrap();
+        let before = g.checks.len();
+        g.checks.retain(|c| c.name != name);
+        before != g.checks.len()
+    };
+    if !removed {
+        return (StatusCode::NOT_FOUND, format!("check {name:?} is not configured")).into_response();
+    }
+    web.node.persist();
+    crate::cli::restart_check_engine(&web.node);
+    // tolerate one last in-flight probe from the signalled engine
+    web.node.probes.write().unwrap().retain(|(cid, _), _| *cid != name);
+    tracing::info!(check = %name, "check removed via webui (local [[checks]], engine restarted)");
+    checks_reply(&web.node)
+}
+
 // ---------- middleware ----------
 
 /// Cookie gate for `/ui` pages and assets: no valid `em_session` cookie
@@ -523,9 +705,19 @@ async fn csp_middleware(req: Request, next: Next) -> Response {
 
 /// `/ui/*` routes (state = [`WebUi`]). Merged into `transport::router`
 /// so the UI is reachable on the mesh port too — a browser sent there
-/// by the `/` compass (parent redirect) finds the login page.
+/// by the `/` compass (parent redirect) finds the login page. The
+/// channel proxy targets the loopback mesh listener derived from
+/// `net.listen_port` (correct for the daemon); tests with ephemeral
+/// routers use [`router_with_wire`] instead.
 pub fn router(node: Arc<NodeState>) -> Router {
-    let web = Arc::new(WebUi::new(node));
+    let wire_addr = format!("127.0.0.1:{}", node.cfg.read().unwrap().net.listen_port);
+    router_with_wire(node, wire_addr)
+}
+
+/// Same as [`router`], with an explicit wire-API address (the mesh
+/// router's ephemeral bind in tests).
+pub fn router_with_wire(node: Arc<NodeState>, wire_addr: String) -> Router {
+    let web = Arc::new(WebUi::with_wire(node, wire_addr));
     let guarded = Router::new()
         .route("/ui", get(index_page))
         .route("/ui/", get(index_page))
@@ -533,6 +725,14 @@ pub fn router(node: Arc<NodeState>) -> Router {
         .route("/ui/style.css", get(style_css))
         .route("/api/ui/state", get(ui_state))
         .route("/api/ui/events", get(ui_events))
+        .route(
+            "/api/ui/channel",
+            axum::routing::post(ui_channel_set).delete(ui_channel_clear),
+        )
+        .route(
+            "/api/ui/checks",
+            put(ui_check_put).delete(ui_check_delete),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             web.clone(),
             cookie_guard,
@@ -1127,6 +1327,288 @@ mod tests {
         assert!(html.contains("data-tab=\"nodes\""), "nodes tab");
         assert!(html.contains("data-tab=\"checks\""), "checks tab");
         assert!(html.contains("data-tab=\"events\""), "events tab");
+        assert!(!html.contains("<script>"), "no inline scripts (CSP)");
+    }
+
+    // ---------- stage c: channel proxy + local checks CRUD ----------
+
+    /// The happy path of the channel proxy: the webui route (cookie
+    /// session) forwards to the REAL wire route of the same process
+    /// with an in-process X-Em-Token. On the parent: set → 200 with
+    /// version+1 and the MASKED topic (the wire reply's full topic
+    /// must never reach the browser), set again → version+2, clear →
+    /// version+3 with the channel gone.
+    #[tokio::test]
+    async fn channel_proxy_set_clear_and_masked_topic() {
+        let n = node();
+        *n.parent.write().unwrap() = Some(1); // self_id is 1 -> we ARE the parent
+        let mesh_base = spawn(mesh_router(n.clone())).await;
+        let mesh_addr = mesh_base.trim_start_matches("http://").to_string();
+        let base = spawn(router_with_wire(n.clone(), mesh_addr)).await;
+        let c = client();
+        let cookie = session(&base, &c).await;
+
+        let set = json!({
+            "kind": "ntfy",
+            "url": "https://push.example.tld",
+            "topic": "super-secret-topic",
+            "priority_down": 4,
+            "priority_recovered": 3,
+        });
+
+        // gated like everything else under /api/ui
+        let r = c
+            .post(format!("{base}/api/ui/channel"))
+            .json(&set)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 303);
+
+        // set on the parent -> 200, version 1, masked topic
+        let r = c
+            .post(format!("{base}/api/ui/channel"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&set)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers().get(reqwest::header::CACHE_CONTROL).unwrap(), "no-store");
+        let body = r.text().await.unwrap();
+        assert!(body.contains("\"version\":1"), "{body}");
+        assert!(body.contains("\"topic\":\"sup…\""), "masked: {body}");
+        assert!(!body.contains("super-secret-topic"), "the full topic NEVER reaches the browser");
+        assert_eq!(n.channels.read().unwrap().version, 1, "the wire route really applied it");
+
+        // replace (full retyping — the UI cannot read the old topic)
+        let set2 = json!({
+            "kind": "ntfy",
+            "url": "https://push2.example.tld",
+            "topic": "another-secret-topic",
+        });
+        let r = c
+            .post(format!("{base}/api/ui/channel"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&set2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = r.text().await.unwrap();
+        assert!(body.contains("\"version\":2"), "{body}");
+        assert!(body.contains("ano…"), "masked new topic: {body}");
+        assert!(!body.contains("another-secret-topic"));
+
+        // clear -> version 3, no channel
+        let r = c
+            .delete(format!("{base}/api/ui/channel"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = r.text().await.unwrap();
+        assert!(body.contains("\"version\":3"), "{body}");
+        assert!(!body.contains("\"channel\":"), "cleared state carries no channel: {body}");
+        assert!(n.channels.read().unwrap().channel.is_none());
+    }
+
+    /// The non-parent case: the wire route's 409 and its explanation
+    /// text pass through the proxy verbatim; nothing was applied.
+    #[tokio::test]
+    async fn channel_proxy_non_parent_409_with_text() {
+        let n = node(); // parent stays None -> NOT the parent
+        let mesh_base = spawn(mesh_router(n.clone())).await;
+        let mesh_addr = mesh_base.trim_start_matches("http://").to_string();
+        let base = spawn(router_with_wire(n, mesh_addr)).await;
+        let c = client();
+        let cookie = session(&base, &c).await;
+
+        let r = c
+            .post(format!("{base}/api/ui/channel"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&json!({"kind": "ntfy", "url": "https://x.tld", "topic": "t"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 409);
+        let text = r.text().await.unwrap();
+        assert!(text.contains("parent"), "the wire explanation passes through: {text}");
+    }
+
+    /// The stage-c criterion, end to end: add a check through the
+    /// dashboard → network.toml on disk changes AND the restarted
+    /// engine really probes it; remove it → the file loses the
+    /// `[[checks]]` table and the check disappears from the
+    /// dashboard state.
+    #[tokio::test]
+    async fn check_crud_updates_disk_config_and_engine_picks_it_up() {
+        let dir = tmp("crud");
+
+        // a local always-ok target (checks.rs test pattern)
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tport = target.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(
+                target,
+                axum::Router::new().route("/ok", axum::routing::get(|| async { "fine" })),
+            )
+            .await
+            .unwrap();
+        });
+
+        let cfg = NetworkConfig::bootstrap("test-secret".into(), "n1".into());
+        cfg.save(&dir.join("network.toml")).unwrap();
+        let node = Arc::new(NodeState::with_persist(cfg, dir.join("network.toml")));
+        let base = spawn(router(node.clone())).await;
+        let c = client();
+        let cookie = session(&base, &c).await;
+
+        // ---- add: 200, disk changed, engine restarted on the new spec
+        let r = c
+            .put(format!("{base}/api/ui/checks"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&json!({
+                "name": "crud1",
+                "url": format!("http://127.0.0.1:{tport}/ok"),
+                "interval": 1,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = r.text().await.unwrap();
+        assert!(body.contains("\"name\":\"crud1\""), "reply carries the spec list: {body}");
+
+        let disk = std::fs::read_to_string(dir.join("network.toml")).unwrap();
+        assert!(disk.contains("[[checks]]") && disk.contains("crud1"), "file on disk changed");
+        assert!(!disk.contains("revision = 2"), "check edits never bump the admin revision");
+
+        async fn state_json(base: &str, c: &reqwest::Client, cookie: &str) -> serde_json::Value {
+            c.get(format!("{base}/api/ui/state"))
+                .header(reqwest::header::COOKIE, cookie)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        }
+        let mut seen = false;
+        for _ in 0..100 {
+            let st = state_json(&base, &c, &cookie).await;
+            let has = st["probes"]
+                .as_array()
+                .map(|p| p.iter().any(|x| x["check_id"] == "crud1"))
+                .unwrap_or(false);
+            let listed = st["checks"]
+                .as_array()
+                .map(|p| p.iter().any(|x| x["name"] == "crud1"))
+                .unwrap_or(false);
+            if has && listed {
+                seen = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+        assert!(seen, "the restarted engine probes the new check (probe in /api/ui/state)");
+
+        // ---- remove: 200, disk section gone, probe rows purged
+        let r = c
+            .delete(format!("{base}/api/ui/checks?name=crud1"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let disk = std::fs::read_to_string(dir.join("network.toml")).unwrap();
+        assert!(!disk.contains("crud1"), "spec removed from disk");
+        assert!(!disk.contains("[[checks]]"), "empty table disappears (skip_serializing_if)");
+
+        let mut gone = false;
+        for _ in 0..100 {
+            let st = state_json(&base, &c, &cookie).await;
+            let has = st["probes"]
+                .as_array()
+                .map(|p| p.iter().any(|x| x["check_id"] == "crud1"))
+                .unwrap_or(false);
+            let listed = st["checks"]
+                .as_array()
+                .map(|p| p.iter().any(|x| x["name"] == "crud1"))
+                .unwrap_or(false);
+            if !has && !listed {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+        assert!(gone, "the removed check disappears from the dashboard");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cheap guards: a check needs a name and an http(s) url; deleting
+    /// an unknown name is a 404, not a silent ok.
+    #[tokio::test]
+    async fn check_put_validation_and_delete_unknown() {
+        let base = spawn(router(node())).await;
+        let c = client();
+        let cookie = session(&base, &c).await;
+
+        for bad in [
+            json!({"name": "   ", "url": "http://x.example/"}),
+            json!({"name": "ok", "url": "ftp://x.example/"}),
+            json!({"name": "ok", "url": ""}),
+        ] {
+            let r = c
+                .put(format!("{base}/api/ui/checks"))
+                .header(reqwest::header::COOKIE, &cookie)
+                .json(&bad)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 400, "rejected: {bad}");
+        }
+
+        let r = c
+            .delete(format!("{base}/api/ui/checks?name=nope"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+    }
+
+    /// The dashboard assets must carry the stage-c controls (forms for
+    /// check add/remove and channel set/delete) — same marker-string
+    /// approach as the stage-b asset test.
+    #[tokio::test]
+    async fn dashboard_assets_carry_stage_c_controls() {
+        let base = spawn(router(node())).await;
+        let c = client();
+        let cookie = session(&base, &c).await;
+
+        let r = c
+            .get(format!("{base}/ui/app.js"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        let js = r.text().await.unwrap();
+        assert!(js.contains("/api/ui/checks"), "check CRUD wired");
+        assert!(js.contains("/api/ui/channel"), "channel CRUD wired");
+
+        let r = c
+            .get(format!("{base}/ui/"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        let html = r.text().await.unwrap();
+        assert!(html.contains("id=\"check-add\""), "check form present");
+        assert!(html.contains("id=\"channel-set\""), "channel form present");
+        assert!(html.contains("чеки применяются на этой ноде"), "the local-apply caveat is shown");
         assert!(!html.contains("<script>"), "no inline scripts (CSP)");
     }
 

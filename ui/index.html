@@ -35,10 +35,32 @@
       <tbody id="edges-body"></tbody>
     </table>
     <p id="channel" class="muted"></p>
+    <h2>Канал оповещений</h2>
+    <p class="muted">меш-канал (ntfy), применяется на parent-ноде; topic в показе маскирован — замена канала вводит topic целиком</p>
+    <form id="channel-set" class="row">
+      <input name="url" placeholder="https://push.example.tld" required>
+      <input name="topic" placeholder="topic (полностью)" required>
+      <input name="priority_down" type="number" min="1" max="5" placeholder="4">
+      <input name="priority_recovered" type="number" min="1" max="5" placeholder="3">
+      <button type="submit">Установить канал</button>
+    </form>
+    <button type="button" id="channel-del">Удалить канал</button>
+    <span id="channel-msg" class="muted"></span>
   </section>
   <section id="sec-checks">
     <h2>Чеки</h2>
     <p class="muted">последний результат каждого чека на каждой ноде (меш-репликация probe-таблицы)</p>
+    <div id="check-list"></div>
+    <form id="check-add" class="row">
+      <input name="name" placeholder="имя чека" required>
+      <input name="url" placeholder="https://example.com" required>
+      <input name="expect" type="number" min="100" max="599" placeholder="код 200">
+      <input name="interval" type="number" min="1" placeholder="интервал 60с">
+      <input name="timeout" type="number" min="1" max="3" placeholder="таймаут 3с">
+      <button type="submit">Добавить / обновить чек</button>
+    </form>
+    <p class="muted">чеки применяются на этой ноде: правится локальный network.toml и перезапускается чек-движок (без меш-репликации)</p>
+    <span id="check-msg" class="muted"></span>
     <table class="grid" id="checks-table">
       <thead id="checks-head"></thead>
       <tbody id="checks-body"></tbody>

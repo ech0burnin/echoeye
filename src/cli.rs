@@ -121,40 +121,10 @@ pub async fn run(dir: &str) -> Result<()> {
     // M3.1 wiring: scheduled HTTP checks from [[checks]] config.
     // M3.3: EVERY node runs all configured checks locally (config is
     // replicated); finished records feed the gossip-shared probe table.
-    if !cfg.checks.is_empty() {
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let specs = cfg.checks.clone();
-        tracing::info!(count = specs.len(), "check engine starting");
-
-        let sink_state = state.clone();
-        let sink_node = cfg.self_id;
-        // M3.7: recorder attached — probe outcomes feed the flap
-        // automaton, transitions become events (threshold comes from
-        // net.flap_fail_threshold via the recorder; the engine's own
-        // flap_threshold arg is the legacy no-recorder path only).
-        let engine = crate::checks::Engine::new(10, cfg.net.flap_fail_threshold)
-            .with_events(state.events.clone())
-            .with_sink(std::sync::Arc::new(
-            move |rec: &crate::checks::CheckRecord| {
-                sink_state.record_own_probe(crate::checks::SiteProbe {
-                    check_id: rec.check.clone(),
-                    node_id: sink_node,
-                    measured_at: rec.at,
-                    outcome: rec.outcome.clone(),
-                    status: rec.status,
-                    ip: rec.ip.clone(),
-                });
-            },
-        ));
-        let engine = std::sync::Arc::new(engine);
-
-        tokio::spawn(async move {
-            engine.run(specs, shutdown_rx).await;
-        });
-        // keep the sender alive for the daemon's lifetime; dropping it would
-        // make `changed()` return immediately and shut the engine down.
-        std::mem::forget(shutdown_tx);
-    }
+    // M6-c: the spawn lives in restart_check_engine() so the web UI's
+    // check CRUD (PUT/DELETE /api/ui/checks) can redo it on the edited
+    // spec set without a daemon restart.
+    restart_check_engine(&state);
 
     // M3.2: directed SSH-availability matrix. Every node probes the
     // sshd of every other configured node (TCP + banner, cheap budgets)
@@ -213,6 +183,83 @@ pub async fn run(dir: &str) -> Result<()> {
     }
 
     transport::serve(state, cfg.net.listen_port).await
+}
+
+// ---------- M6-c: check-engine restart handle ----------
+
+/// Shutdown handle of the currently running check engine. The daemon
+/// spawns the engine once at boot ([`run`]); the web UI's check CRUD
+/// (PUT/DELETE `/api/ui/checks`, webui.rs) edits the LOCAL `[[checks]]`
+/// table and then calls [`restart_check_engine`] to make the edit live
+/// without a process restart. std Mutex on purpose: held only for the
+/// quick sender swap, never across an await.
+///
+/// The static holds the live sender forever — the M3.1 note applies:
+/// dropping it would make every engine task's `changed()` select
+/// resolve immediately (busy-loop instead of shutdown). NB: the handle
+/// is process-global, so one process runs one engine at a time — true
+/// for the daemon; tests that exercise real engines keep to one at a
+/// time (the stage-c webui test is the only one).
+static CHECK_ENGINE_SHUTDOWN: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>> =
+    std::sync::Mutex::new(None);
+
+/// (Re)spawn the local check engine from the CURRENT config view: any
+/// previously running engine is signalled to stop first (its tasks
+/// break out of the select loop; a probe already in flight may still
+/// record one last result), then a fresh engine starts on the current
+/// `[[checks]]` specs. No checks configured = the old engine stops and
+/// none starts — exactly what a daemon restart would do. Specs, flap
+/// threshold and self id are read live from `state`, so callers never
+/// race a stale copy.
+///
+/// The wiring (probe sink into the gossip-shared table + event
+/// recorder for the flap automaton) is byte-for-byte the M3.1/M3.7
+/// boot wiring — `run` delegates its initial spawn here too.
+pub fn restart_check_engine(state: &std::sync::Arc<transport::NodeState>) {
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let previous = {
+        let mut handle = CHECK_ENGINE_SHUTDOWN.lock().unwrap();
+        handle.replace(shutdown_tx)
+    };
+    if let Some(old) = previous {
+        // send(true) breaks the old tasks' selects; the dropped sender
+        // afterwards is harmless — the value stays true, so a task that
+        // missed the notification breaks on its next `changed()` Err.
+        let _ = old.send(true);
+    }
+
+    let (specs, flap_fail_threshold, self_id) = {
+        let g = state.cfg.read().unwrap();
+        (g.checks.clone(), g.net.flap_fail_threshold, g.self_id)
+    };
+    if specs.is_empty() {
+        tracing::info!("check engine: no [[checks]] configured, engine stopped");
+        return;
+    }
+    tracing::info!(count = specs.len(), "check engine (re)starting");
+
+    let sink_state = state.clone();
+    // M3.7: recorder attached — probe outcomes feed the flap automaton,
+    // transitions become events (threshold comes from
+    // net.flap_fail_threshold via the recorder; the engine's own
+    // flap_threshold arg is the legacy no-recorder path only).
+    let engine = crate::checks::Engine::new(10, flap_fail_threshold)
+        .with_events(state.events.clone())
+        .with_sink(std::sync::Arc::new(move |rec: &crate::checks::CheckRecord| {
+            sink_state.record_own_probe(crate::checks::SiteProbe {
+                check_id: rec.check.clone(),
+                node_id: self_id,
+                measured_at: rec.at,
+                outcome: rec.outcome.clone(),
+                status: rec.status,
+                ip: rec.ip.clone(),
+            });
+        }));
+    let engine = std::sync::Arc::new(engine);
+
+    tokio::spawn(async move {
+        engine.run(specs, shutdown_rx).await;
+    });
 }
 
 /// M4.4: wire the ALWAYS-ON push forwarder to the event recorder's

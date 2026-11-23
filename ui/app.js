@@ -244,12 +244,137 @@
         renderHeader();
         renderNodes();
         renderChecks();
+        renderCheckList();
         renderEvents();
         $("updated").textContent = "обновлено " + t.toLocaleTimeString();
       })
       .catch(function (e) {
         $("updated").textContent = "ошибка обновления: " + e.message;
       });
+  }
+
+  // ---------- stage c: CRUD (checks + channel) ----------
+
+  // Send a mutation and surface the server's explanation on failure
+  // (the channel proxy passes the wire 409 text through verbatim).
+  // All DOM feedback goes through textContent — no raw HTML paths.
+  function sendJson(url, method, body) {
+    var opts = { method: method, credentials: "same-origin" };
+    if (body !== null && body !== undefined) {
+      opts.headers = { "Content-Type": "application/json" };
+      opts.body = JSON.stringify(body);
+    }
+    return fetch(url, opts).then(function (r) {
+      return r.text().then(function (text) {
+        if (!r.ok) throw new Error(text || ("HTTP " + r.status));
+        return text;
+      });
+    });
+  }
+
+  function formValue(form, name) {
+    var v = form.elements[name].value.trim();
+    return v === "" ? null : v;
+  }
+
+  function renderCheckList() {
+    var box = $("check-list");
+    if (!box || !state) return;
+    clearEl(box);
+    var checks = state.checks || [];
+    if (!checks.length) {
+      var p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = "чеков на этой ноде нет";
+      box.appendChild(p);
+      return;
+    }
+    var list = document.createElement("ul");
+    list.className = "checks";
+    for (var i = 0; i < checks.length; i++) {
+      var item = document.createElement("li");
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "del";
+      b.textContent = "×";
+      b.title = "удалить чек " + checks[i].name;
+      (function (name) {
+        b.addEventListener("click", function () {
+          $("check-msg").textContent = "удаляю " + name + "…";
+          sendJson("/api/ui/checks?name=" + encodeURIComponent(name), "DELETE", null)
+            .then(function () { $("check-msg").textContent = "чек " + name + " удалён"; poll(); })
+            .catch(function (e) { $("check-msg").textContent = "ошибка: " + e.message; });
+        });
+      })(checks[i].name);
+      item.appendChild(b);
+      var label = document.createElement("span");
+      label.textContent = " " + checks[i].name + " · " + checks[i].url +
+        " · каждые " + (checks[i].interval || 60) + "с · ждать " +
+        (checks[i].expect || 200) + " · таймаут " + (checks[i].timeout || 3) + "с";
+      item.appendChild(label);
+      list.appendChild(item);
+    }
+    box.appendChild(list);
+  }
+
+  function wireCheckForm() {
+    var form = $("check-add");
+    if (!form) return;
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var spec = {
+        name: formValue(form, "name"),
+        url: formValue(form, "url"),
+      };
+      var expect = formValue(form, "expect");
+      var interval = formValue(form, "interval");
+      var timeout = formValue(form, "timeout");
+      if (expect !== null) spec.expect = Number(expect);
+      if (interval !== null) spec.interval = Number(interval);
+      if (timeout !== null) spec.timeout = Number(timeout);
+      $("check-msg").textContent = "сохраняю чек " + spec.name + "…";
+      sendJson("/api/ui/checks", "PUT", spec)
+        .then(function () {
+          $("check-msg").textContent = "чек " + spec.name + " сохранён, движок перезапущен";
+          form.reset();
+          poll();
+        })
+        .catch(function (e) { $("check-msg").textContent = "ошибка: " + e.message; });
+    });
+  }
+
+  function wireChannelForm() {
+    var form = $("channel-set");
+    if (!form) return;
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var channel = {
+        kind: "ntfy",
+        url: formValue(form, "url"),
+        topic: formValue(form, "topic"),
+      };
+      var pd = formValue(form, "priority_down");
+      var pr = formValue(form, "priority_recovered");
+      if (pd !== null) channel.priority_down = Number(pd);
+      if (pr !== null) channel.priority_recovered = Number(pr);
+      $("channel-msg").textContent = "устанавливаю канал…";
+      sendJson("/api/ui/channel", "POST", channel)
+        .then(function () {
+          $("channel-msg").textContent = "канал установлен";
+          form.reset();
+          poll();
+        })
+        .catch(function (e) { $("channel-msg").textContent = "ошибка: " + e.message; });
+    });
+
+    var del = $("channel-del");
+    if (!del) return;
+    del.addEventListener("click", function () {
+      $("channel-msg").textContent = "удаляю канал…";
+      sendJson("/api/ui/channel", "DELETE", null)
+        .then(function () { $("channel-msg").textContent = "канал удалён"; poll(); })
+        .catch(function (e) { $("channel-msg").textContent = "ошибка: " + e.message; });
+    });
   }
 
   // ---------- wiring ----------
@@ -261,6 +386,8 @@
     })(buttons[b]);
   }
   showTab("nodes");
+  wireCheckForm();
+  wireChannelForm();
   poll();
   window.setInterval(poll, POLL_MS);
 })();
