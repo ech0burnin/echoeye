@@ -15,11 +15,17 @@
 //! the parent), while [`serve`] binds the dedicated `[webui]` listener
 //! (default `127.0.0.1:8686`) with a bare-`/` → `/ui/` redirect.
 
+use crate::channels::{mask_topic, ChannelState, DeliveryChannel};
+use crate::checks::{chrono_pseudo::Ts, SiteProbe};
+use crate::config::EdgeEntry;
 use crate::crypto;
-use crate::transport::NodeState;
+use crate::docker::DockerProbe;
+use crate::selfstats::UnitStatus;
+use crate::sshmatrix::SshProbe;
+use crate::transport::{NodeState, SeenEntry};
 use axum::{
     body::Bytes,
-    extract::{Request, State},
+    extract::{Query, Request, State},
     http::{header, HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
@@ -27,9 +33,11 @@ use axum::{
     Json, Router,
 };
 use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Sha256;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -53,6 +61,15 @@ const LOGIN_WINDOW: Duration = Duration::from_secs(60);
 /// Everything the UI serves is same-origin (`default-src 'self'`); no
 /// inline scripts/styles — the assets live in `ui/app.js`/`ui/style.css`.
 const CSP: &str = "default-src 'self'";
+
+/// Dashboard read API (M6-b): tail size for `GET /api/ui/events`,
+/// overridable via `?limit=`, clamped to this ceiling.
+const EVENTS_DEFAULT_LIMIT: usize = 200;
+const EVENTS_MAX_LIMIT: usize = 1000;
+/// Where the daemon keeps the event history relative to network.toml
+/// (see `cli::run`: persist = `<dir>/network.toml`, events log =
+/// `<dir>/logs/events.jsonl`).
+const EVENTS_REL_PATH: [&str; 2] = ["logs", "events.jsonl"];
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
@@ -310,6 +327,166 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+// ---------- stage b: dashboard read API ----------
+
+/// Node projection for the dashboard: id/name/address only. The gossip
+/// `NodeEntry` also carries `public_key` and the `ssh` dial params —
+/// key material and jump-host credentials the browser has no business
+/// seeing (PLAN M6-b: state WITHOUT public_key/ssh).
+#[derive(Serialize)]
+struct UiNode {
+    id: u32,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    address: Option<String>,
+}
+
+/// Channel projection with the topic masked by the daemon's own 3-char
+/// rule ([`mask_topic`]) — the ntfy topic doubles as a push credential
+/// and must never reach the browser in clear (same rule as every log
+/// line, PLAN M6-b).
+#[derive(Serialize)]
+struct UiChannel {
+    kind: &'static str,
+    url: String,
+    topic: String,
+    priority_down: u8,
+    priority_recovered: u8,
+}
+
+#[derive(Serialize)]
+struct UiChannels {
+    version: u64,
+    /// None at version > 0 = explicitly cleared (not "unknown").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel: Option<UiChannel>,
+}
+
+/// `GET /api/ui/state` payload: the gossip snapshot minus secrets plus
+/// `now_ms` (server clock) so the UI can render `seen` ages without
+/// trusting the browser's clock.
+#[derive(Serialize)]
+struct UiState {
+    from: u32,
+    revision: u64,
+    now_ms: u64,
+    parent: Option<u32>,
+    nodes: Vec<UiNode>,
+    edges: Vec<EdgeEntry>,
+    probes: Vec<SiteProbe>,
+    ssh: Vec<SshProbe>,
+    seen: Vec<SeenEntry>,
+    units: Vec<UnitStatus>,
+    docker: Vec<DockerProbe>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channels: Option<UiChannels>,
+}
+
+/// Mask the channel state for the browser (topic only; url/priorities
+/// are operator settings, not credentials).
+fn mask_channels(state: Option<ChannelState>) -> Option<UiChannels> {
+    let st = state?;
+    let channel = st.channel.as_ref().map(
+        |DeliveryChannel::Ntfy { url, topic, priority_down, priority_recovered }| UiChannel {
+            kind: "ntfy",
+            url: url.clone(),
+            topic: mask_topic(topic),
+            priority_down: *priority_down,
+            priority_recovered: *priority_recovered,
+        },
+    );
+    Some(UiChannels { version: st.version, channel })
+}
+
+/// JSON reply with `Cache-Control: no-store` — dashboard data is live
+/// state, a cached page is a stale dashboard (PLAN M6-d, one header,
+/// applied from day one).
+fn api_json(v: impl Serialize) -> Response {
+    let mut resp = Json(v).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// `GET /api/ui/state` — the live dashboard projection of the gossip
+/// snapshot (fake-node smoke: a probe recorded by `record_own_probe`
+/// surfaces here, see the stage-b tests).
+async fn ui_state(State(web): State<Arc<WebUi>>) -> Response {
+    let snap = web.node.snapshot_msg();
+    api_json(UiState {
+        from: snap.from,
+        revision: snap.revision,
+        now_ms: Ts::now().unix_ms(),
+        parent: *web.node.parent.read().unwrap(),
+        nodes: snap
+            .nodes
+            .into_iter()
+            .map(|n| UiNode { id: n.id, name: n.name, address: n.address })
+            .collect(),
+        edges: snap.edges,
+        probes: snap.probes,
+        ssh: snap.ssh,
+        seen: snap.seen,
+        units: snap.units,
+        docker: snap.docker,
+        channels: mask_channels(snap.channels),
+    })
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    limit: Option<usize>,
+}
+
+/// The daemon's event history path, derived from `persist_path` the
+/// same way `cli::run` derives it (network.toml lives in `<dir>`,
+/// events in `<dir>/logs/events.jsonl`). No persist path (tests,
+/// library embedding) = no history to serve.
+fn events_log_path(node: &NodeState) -> Option<PathBuf> {
+    let persist = node.persist_path.as_ref()?;
+    let dir = persist.parent().unwrap_or(std::path::Path::new(""));
+    Some(dir.join(EVENTS_REL_PATH[0]).join(EVENTS_REL_PATH[1]))
+}
+
+/// Last `limit` parseable events from the JSONL history plus the count
+/// of dropped garbage lines. Tolerates a missing file (empty) and
+/// stray non-JSON lines (skipped, counted) — the same contract as the
+/// CLI's `status` tail, so a corrupted log never breaks the dashboard.
+/// Pure so tests can pin the semantics without a server.
+fn events_tail(path: &std::path::Path, limit: usize) -> (Vec<crate::events::Event>, usize) {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut events = Vec::new();
+    let mut dropped = 0usize;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<crate::events::Event>(line) {
+            Ok(ev) => events.push(ev),
+            Err(_) => dropped += 1,
+        }
+    }
+    if events.len() > limit {
+        events.drain(..events.len() - limit);
+    }
+    (events, dropped)
+}
+
+/// `GET /api/ui/events?limit=N` — tail of THIS node's own confirmed
+/// state transitions, newest first for direct top-down rendering.
+async fn ui_events(
+    State(web): State<Arc<WebUi>>,
+    Query(q): Query<EventsQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(EVENTS_DEFAULT_LIMIT).clamp(1, EVENTS_MAX_LIMIT);
+    let (mut events, dropped) = match events_log_path(&web.node) {
+        Some(path) => events_tail(&path, limit),
+        None => (Vec::new(), 0),
+    };
+    events.reverse(); // newest first
+    api_json(json!({ "events": events, "dropped": dropped }))
+}
+
 // ---------- middleware ----------
 
 /// Cookie gate for `/ui` pages and assets: no valid `em_session` cookie
@@ -354,6 +531,8 @@ pub fn router(node: Arc<NodeState>) -> Router {
         .route("/ui/", get(index_page))
         .route("/ui/app.js", get(app_js))
         .route("/ui/style.css", get(style_css))
+        .route("/api/ui/state", get(ui_state))
+        .route("/api/ui/events", get(ui_events))
         .route_layer(axum::middleware::from_fn_with_state(
             web.clone(),
             cookie_guard,
@@ -687,6 +866,268 @@ mod tests {
             r.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
             "text/css; charset=utf-8"
         );
+    }
+
+    // ---------- stage b: dashboard read API ----------
+
+    // EdgeEntry/SiteProbe/ChannelState/DeliveryChannel arrive via the
+    // glob `use super::*` above; these are new in the tests only.
+    use crate::checks::CheckOutcome;
+    use crate::config::{NodeEntry, SshDial};
+
+    /// Log in and return the `em_session=...` cookie pair.
+    async fn session(base: &str, c: &reqwest::Client) -> String {
+        let r = c
+            .post(format!("{base}/ui/login"))
+            .json(&json!({ "secret": "test-secret" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Fresh tempdir for the events-history tests (pattern: checks.rs).
+    fn tmp(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("em-m6b-webui-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Fake-node smoke + secret stripping: a peer carrying key material
+    /// and ssh dial params, a recorded probe and a live channel must
+    /// come back as the dashboard projection — with ONLY the masked
+    /// topic, never the network secret, public key or ssh host.
+    #[tokio::test]
+    async fn state_projection_strips_secrets_and_masks_topic() {
+        let node = node();
+        {
+            let mut g = node.cfg.write().unwrap();
+            g.nodes.push(NodeEntry {
+                id: 7,
+                name: "peer7".into(),
+                public_key: Some("cafebabecafebabecafebabecafebabe01".into()),
+                address: Some("peer7.example:8687".into()),
+                ssh: Some(SshDial {
+                    host: "192.168.99.7".into(),
+                    port: 22,
+                    user: "root".into(),
+                    forward_host: None,
+                    forward_port: None,
+                }),
+            });
+            g.edges.push(EdgeEntry { a: 1, b: 7, latency_ms: Some(42) });
+        }
+        // the "live mesh" bit of the criterion: a recorded probe must
+        // surface through the dashboard endpoint
+        node.record_own_probe(SiteProbe {
+            check_id: "example".into(),
+            node_id: 1,
+            measured_at: Ts::now(),
+            outcome: CheckOutcome::Ok { latency_ms: 128 },
+            status: Some(200),
+            ip: Some("93.184.216.34".into()),
+        });
+        *node.channels.write().unwrap() = ChannelState {
+            version: 3,
+            channel: Some(DeliveryChannel::Ntfy {
+                url: "https://push.example.tld".into(),
+                topic: "super-secret-topic".into(),
+                priority_down: 4,
+                priority_recovered: 3,
+            }),
+        };
+
+        let base = spawn(router(node)).await;
+        let c = client();
+
+        // gated exactly like the pages
+        let r = c.get(format!("{base}/api/ui/state")).send().await.unwrap();
+        assert_eq!(r.status(), 303);
+        assert_eq!(r.headers().get(reqwest::header::LOCATION).unwrap(), "/ui/login");
+
+        let cookie = session(&base, &c).await;
+        let r = c
+            .get(format!("{base}/api/ui/state"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers().get(reqwest::header::CACHE_CONTROL).unwrap(), "no-store");
+        let body = r.text().await.unwrap();
+
+        // secrets must not leak (assert on the raw JSON text). Note:
+        // the "ssh" KEY itself may appear — the sshMATRIX (from/to/
+        // outcome, no credentials) is part of the projection; what
+        // must be gone are the node-level dial PARAMS below.
+        assert!(!body.contains("test-secret"), "network secret");
+        assert!(!body.contains("cafebabecafebabecafebabe"), "peer public key");
+        assert!(!body.contains("public_key"), "field itself is gone");
+        assert!(!body.contains("192.168.99.7"), "ssh dial host");
+        assert!(!body.contains("forward_host"), "ssh dial params are gone");
+        assert!(!body.contains("super-secret-topic"), "full topic");
+        assert!(!body.contains("root"), "ssh user");
+
+        // the masked projection is all there
+        assert!(body.contains("\"name\":\"peer7\""), "peer node listed");
+        assert!(body.contains("\"address\":\"peer7.example:8687\""), "address kept");
+        assert!(body.contains("\"latency_ms\":42"), "edge latency kept");
+        assert!(body.contains("\"check_id\":\"example\""), "probe visible");
+        assert!(body.contains("\"latency_ms\":128"), "probe latency");
+        assert!(body.contains("\"topic\":\"sup…\""), "masked topic (3 chars + ellipsis)");
+        assert!(body.contains("\"version\":3"), "channel version");
+        assert!(body.contains("\"from\":1"), "self id");
+    }
+
+    /// The tail semantics: file order, garbage skipped and counted,
+    /// missing file = empty, limit keeps the LAST events.
+    #[test]
+    fn events_tail_tolerates_garbage_and_caps_limit() {
+        let dir = tmp("tail");
+        let path = dir.join("events.jsonl");
+
+        // missing file: empty, not an error
+        let (evs, dropped) = events_tail(&path, 200);
+        assert!(evs.is_empty());
+        assert_eq!(dropped, 0);
+
+        let mk = |ms: u64, target: &str| {
+            format!(r#"{{"at_ms":{ms},"target":"{target}","change":"down","detail":null}}"#)
+        };
+        std::fs::write(
+            &path,
+            format!("{}\nnot json\n\n{{broken\n{}\n", mk(1, "site:a"), mk(2, "site:b")),
+        )
+        .unwrap();
+        let (evs, dropped) = events_tail(&path, 200);
+        assert_eq!(evs.len(), 2, "only the parseable lines");
+        assert_eq!(dropped, 2, "stray lines counted, empty line skipped");
+        assert_eq!((evs[0].at_ms, evs[1].at_ms), (1, 2), "file order preserved");
+
+        let (evs, _) = events_tail(&path, 1);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].at_ms, 2, "the tail keeps the newest end");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Integration: the events endpoint serves from the dir implied by
+    /// `persist_path`, newest first, gated by the session cookie, and
+    /// answers valid JSON for a missing/garbage history file.
+    #[tokio::test]
+    async fn events_endpoint_tolerant_gated_and_newest_first() {
+        let dir = tmp("endpoint");
+        let node = Arc::new(NodeState::with_persist(
+            NetworkConfig::bootstrap("test-secret".into(), "n1".into()),
+            dir.join("network.toml"),
+        ));
+        let base = spawn(router(node)).await;
+        let c = client();
+
+        let r = c.get(format!("{base}/api/ui/events")).send().await.unwrap();
+        assert_eq!(r.status(), 303, "gated like everything else");
+        assert_eq!(r.headers().get(reqwest::header::LOCATION).unwrap(), "/ui/login");
+
+        let cookie = session(&base, &c).await;
+
+        // no logs/ dir yet: valid empty JSON, not an error
+        let r = c
+            .get(format!("{base}/api/ui/events"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers().get(reqwest::header::CACHE_CONTROL).unwrap(), "no-store");
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["events"].as_array().unwrap().len(), 0);
+        assert_eq!(v["dropped"], 0);
+
+        // a history with real + garbage lines
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::write(
+            dir.join("logs").join("events.jsonl"),
+            concat!(
+                r#"{"at_ms":100,"target":"site:a","change":"down","detail":"timeout"}"#, "\n",
+                "garbage line\n",
+                r#"{"at_ms":200,"target":"node:7","change":"recovered","detail":null}"#, "\n",
+            ),
+        )
+        .unwrap();
+        let r = c
+            .get(format!("{base}/api/ui/events"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = r.json().await.unwrap();
+        let evs = v["events"].as_array().unwrap();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0]["at_ms"], 200, "newest first");
+        assert_eq!(evs[0]["target"], "node:7");
+        assert_eq!(evs[1]["detail"], "timeout");
+        assert_eq!(v["dropped"], 1, "garbage counted");
+
+        // ?limit=1 keeps just the newest
+        let r = c
+            .get(format!("{base}/api/ui/events?limit=1"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        let v: serde_json::Value = r.json().await.unwrap();
+        let evs = v["events"].as_array().unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0]["at_ms"], 200);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The dashboard assets must actually poll the stage-b API and
+    /// carry the tab skeleton — guards against a stale skeleton after
+    /// a botched stage-b UI edit (CSP forbids inline, so the markers
+    /// live in the served files themselves).
+    #[tokio::test]
+    async fn dashboard_assets_poll_the_stage_b_api() {
+        let base = spawn(router(node())).await;
+        let c = client();
+        let cookie = session(&base, &c).await;
+
+        let r = c
+            .get(format!("{base}/ui/app.js"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let js = r.text().await.unwrap();
+        assert!(js.contains("/api/ui/state"), "polls state");
+        assert!(js.contains("/api/ui/events"), "polls events");
+        assert!(!js.contains("innerHTML"), "DOM built via textContent only");
+
+        let r = c
+            .get(format!("{base}/ui/"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let html = r.text().await.unwrap();
+        assert!(html.contains("data-tab=\"nodes\""), "nodes tab");
+        assert!(html.contains("data-tab=\"checks\""), "checks tab");
+        assert!(html.contains("data-tab=\"events\""), "events tab");
+        assert!(!html.contains("<script>"), "no inline scripts (CSP)");
     }
 
     // ---------- regression: the merged mesh router ----------

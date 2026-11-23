@@ -1,15 +1,266 @@
-// echoeye web ui — M6 stage a skeleton.
-// Stage b grows this into the live dashboard: poll /api/ui/state and
-// /api/ui/events every 5s and render nodes / probes / events tables.
-// No build step, no external libraries — same philosophy as the daemon.
+// echoeye web ui — M6 stage b: the live dashboard.
+// Polls /api/ui/state + /api/ui/events every 5s and renders three
+// tabs: nodes (+ edges), checks (probe matrix), events. No build step,
+// no external libraries, no raw HTML injection — all DOM is built
+// through createElement/textContent, so untrusted strings (check
+// reasons, event details) can never inject markup (CSP: default-src
+// 'self').
 (function () {
   "use strict";
-  var el = document.getElementById("content");
-  if (el) {
-    el.textContent = "ui skeleton loaded (stage a); session ok";
+
+  var POLL_MS = 5000;
+  // A node counts as alive when gossip saw it recently. Generous on
+  // purpose: the default gossip interval is 10s, one lost round must
+  // not flip the dot. Stage d may refine (backoff-aware).
+  var ALIVE_AFTER_MS = 90000;
+
+  var state = null; // last /api/ui/state payload
+  var events = [];  // last /api/ui/events payload (newest first)
+
+  // ---------- tiny dom helpers ----------
+
+  function $(id) { return document.getElementById(id); }
+  function clearEl(el) { while (el.firstChild) el.removeChild(el.firstChild); }
+  function td(text, cls) {
+    var t = document.createElement("td");
+    t.textContent = text === null || text === undefined ? "—" : String(text);
+    if (cls) t.className = cls;
+    return t;
   }
-  var node = document.getElementById("node");
-  if (node) {
-    node.textContent = document.title;
+  function th(text) {
+    var h = document.createElement("th");
+    h.textContent = text;
+    return h;
   }
+  function tr(cells) {
+    var r = document.createElement("tr");
+    for (var i = 0; i < cells.length; i++) r.appendChild(cells[i]);
+    return r;
+  }
+  function emptyRow(tbody, text, cols) {
+    var r = document.createElement("tr");
+    var c = td(text, "muted");
+    c.colSpan = cols;
+    r.appendChild(c);
+    tbody.appendChild(r);
+  }
+
+  // ---------- formatting ----------
+
+  function fmtAge(ms) {
+    if (ms === null || ms === undefined) return null;
+    var s = Math.max(0, Math.round(ms / 1000));
+    if (s < 60) return s + " с";
+    var m = Math.floor(s / 60);
+    if (m < 60) return m + " мин";
+    var h = Math.floor(m / 60);
+    return h + " ч " + (m % 60) + " мин";
+  }
+  function fmtTime(ms) {
+    var d = new Date(ms);
+    return d.toLocaleString ? d.toLocaleString() : String(ms);
+  }
+  function nodeName(nodes, id) {
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].id === id) return nodes[i].name + " (#" + id + ")";
+    }
+    return "#" + id;
+  }
+
+  // ---------- tabs ----------
+
+  var TABS = ["nodes", "checks", "events"];
+  function showTab(name) {
+    for (var i = 0; i < TABS.length; i++) {
+      var t = TABS[i];
+      var btn = $("tab-" + t);
+      var sec = $("sec-" + t);
+      if (!btn || !sec) continue;
+      var active = t === name;
+      btn.className = active ? "active" : "";
+      sec.className = active ? "" : "hidden";
+    }
+  }
+
+  // ---------- renderers ----------
+
+  function renderHeader() {
+    if (!state) return;
+    var parts = ["нода #" + state.from, "rev " + state.revision];
+    if (state.parent !== null && state.parent !== undefined) {
+      parts.push("parent: " + nodeName(state.nodes || [], state.parent));
+    }
+    $("node").textContent = parts.join(" · ");
+
+    var ch = state.channels;
+    var line = "канал: ";
+    if (!ch) {
+      line += "нет данных";
+    } else if (!ch.channel) {
+      line += "выключен (version " + ch.version + ")";
+    } else {
+      line += ch.channel.kind + " " + ch.channel.url +
+        " topic " + ch.channel.topic + " (version " + ch.version + ")";
+    }
+    $("channel").textContent = line;
+  }
+
+  function renderNodes() {
+    if (!state) return;
+    var nodes = (state.nodes || []).slice().sort(function (a, b) { return a.id - b.id; });
+    var lastSeen = {};
+    var seen = state.seen || [];
+    for (var i = 0; i < seen.length; i++) {
+      var s = seen[i];
+      if (!lastSeen[s.id] || s.at_ms > lastSeen[s.id]) lastSeen[s.id] = s.at_ms;
+    }
+
+    var tbody = $("nodes-body");
+    clearEl(tbody);
+    if (!nodes.length) { emptyRow(tbody, "нод нет", 4); return; }
+    for (var j = 0; j < nodes.length; j++) {
+      var n = nodes[j];
+      var seenAt = lastSeen[n.id] || null;
+      var age = seenAt !== null ? (state.now_ms - seenAt) : null;
+      var alive = age !== null && age < ALIVE_AFTER_MS;
+      var nameCell = td(n.name + " (#" + n.id + ")" + (n.id === state.from ? " · это мы" : ""));
+      var dot = document.createElement("span");
+      dot.className = "dot " + (alive ? "ok" : "dead");
+      dot.title = alive ? "живой" : "нет свежих доказательств";
+      nameCell.insertBefore(dot, nameCell.firstChild);
+      tbody.appendChild(tr([
+        nameCell,
+        td(n.address),
+        td(fmtAge(age)),
+        td(alive ? "живой" : "тихая", alive ? "ok" : "fail")
+      ]));
+    }
+
+    var etbody = $("edges-body");
+    clearEl(etbody);
+    var edges = state.edges || [];
+    if (!edges.length) { emptyRow(etbody, "связей нет", 3); return; }
+    for (var k = 0; k < edges.length; k++) {
+      var e = edges[k];
+      etbody.appendChild(tr([
+        td(nodeName(nodes, e.a)),
+        td(nodeName(nodes, e.b)),
+        td(e.latency_ms === null || e.latency_ms === undefined ? "—" : e.latency_ms + " мс")
+      ]));
+    }
+  }
+
+  function renderChecks() {
+    if (!state) return;
+    // latest probe per (check_id, node_id); the table may contain
+    // duplicates from racing gossip rounds — last write wins by ts.
+    var latest = {};
+    var probes = state.probes || [];
+    for (var i = 0; i < probes.length; i++) {
+      var p = probes[i];
+      var key = p.check_id + "\u0000" + p.node_id;
+      if (!latest[key] || p.measured_at >= latest[key].measured_at) latest[key] = p;
+    }
+    var checkIds = {}, nodeIds = {};
+    for (var key2 in latest) {
+      if (!Object.prototype.hasOwnProperty.call(latest, key2)) continue;
+      var pr = latest[key2];
+      checkIds[pr.check_id] = true;
+      nodeIds[pr.node_id] = true;
+    }
+    var checks = Object.keys(checkIds).sort();
+    var nodes = Object.keys(nodeIds).map(Number).sort(function (a, b) { return a - b; });
+
+    var head = $("checks-head");
+    clearEl(head);
+    var hr = document.createElement("tr");
+    hr.appendChild(th("чек"));
+    for (var n = 0; n < nodes.length; n++) {
+      hr.appendChild(th(nodeName(state.nodes || [], nodes[n])));
+    }
+    head.appendChild(hr);
+
+    var tbody = $("checks-body");
+    clearEl(tbody);
+    if (!checks.length) { emptyRow(tbody, "нет данных чеков", 1 + Math.max(1, nodes.length)); return; }
+    for (var c = 0; c < checks.length; c++) {
+      var cells = [td(checks[c])];
+      for (var m = 0; m < nodes.length; m++) {
+        var probe = latest[checks[c] + "\u0000" + nodes[m]];
+        if (!probe) {
+          cells.push(td(null, "unknown"));
+          continue;
+        }
+        var out = probe.outcome || {};
+        if (out.status === "ok") {
+          var cell = td(out.latency_ms + " мс", "ok");
+          cell.title = fmtTime(probe.measured_at) + (probe.status ? " · HTTP " + probe.status : "");
+          cells.push(cell);
+        } else if (out.status === "fail") {
+          var fc = td("fail", "fail");
+          fc.title = out.reason || "";
+          cells.push(fc);
+        } else {
+          var uc = td("unknown", "unknown");
+          uc.title = out.reason || "";
+          cells.push(uc);
+        }
+      }
+      tbody.appendChild(tr(cells));
+    }
+  }
+
+  function renderEvents() {
+    var tbody = $("events-body");
+    clearEl(tbody);
+    if (!events.length) { emptyRow(tbody, "событий нет", 4); return; }
+    for (var i = 0; i < events.length; i++) {
+      var ev = events[i];
+      var down = ev.change === "down";
+      tbody.appendChild(tr([
+        td(fmtTime(ev.at_ms)),
+        td(ev.target),
+        td(down ? "down" : "recovered", down ? "fail" : "ok"),
+        td(ev.detail)
+      ]));
+    }
+  }
+
+  // ---------- poll loop ----------
+
+  function fetchJson(url) {
+    return fetch(url, { credentials: "same-origin" }).then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status + " " + url);
+      return r.json();
+    });
+  }
+
+  function poll() {
+    var t = new Date();
+    Promise.all([fetchJson("/api/ui/state"), fetchJson("/api/ui/events")])
+      .then(function (rs) {
+        state = rs[0];
+        events = rs[1].events || [];
+        renderHeader();
+        renderNodes();
+        renderChecks();
+        renderEvents();
+        $("updated").textContent = "обновлено " + t.toLocaleTimeString();
+      })
+      .catch(function (e) {
+        $("updated").textContent = "ошибка обновления: " + e.message;
+      });
+  }
+
+  // ---------- wiring ----------
+
+  var buttons = document.querySelectorAll("[data-tab]");
+  for (var b = 0; b < buttons.length; b++) {
+    (function (btn) {
+      btn.addEventListener("click", function () { showTab(btn.getAttribute("data-tab")); });
+    })(buttons[b]);
+  }
+  showTab("nodes");
+  poll();
+  window.setInterval(poll, POLL_MS);
 })();

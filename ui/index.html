@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="ru">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -11,10 +11,50 @@
 <header>
   <h1>echoeye</h1>
   <span id="node" class="muted"></span>
+  <span id="updated" class="muted"></span>
 </header>
+<nav id="tabs">
+  <button type="button" id="tab-nodes" data-tab="nodes">Ноды</button>
+  <button type="button" id="tab-checks" data-tab="checks">Чеки</button>
+  <button type="button" id="tab-events" data-tab="events">События</button>
+</nav>
 <main>
-  <p id="content" class="muted">web ui skeleton &mdash; the live dashboard arrives in stage b (M6)</p>
+  <section id="sec-nodes">
+    <h2>Ноды</h2>
+    <table class="grid">
+      <thead>
+        <tr><th>Нода</th><th>Адрес</th><th>Видели</th><th>Живость</th></tr>
+      </thead>
+      <tbody id="nodes-body"></tbody>
+    </table>
+    <h2>Связи</h2>
+    <table class="grid">
+      <thead>
+        <tr><th>Из</th><th>В</th><th>Задержка</th></tr>
+      </thead>
+      <tbody id="edges-body"></tbody>
+    </table>
+    <p id="channel" class="muted"></p>
+  </section>
+  <section id="sec-checks">
+    <h2>Чеки</h2>
+    <p class="muted">последний результат каждого чека на каждой ноде (меш-репликация probe-таблицы)</p>
+    <table class="grid" id="checks-table">
+      <thead id="checks-head"></thead>
+      <tbody id="checks-body"></tbody>
+    </table>
+  </section>
+  <section id="sec-events">
+    <h2>События</h2>
+    <p class="muted">подтверждённые переходы, наблюдаемые этой нодой (logs/events.jsonl)</p>
+    <table class="grid">
+      <thead>
+        <tr><th>Время</th><th>Цель</th><th>Событие</th><th>Детали</th></tr>
+      </thead>
+      <tbody id="events-body"></tbody>
+    </table>
+  </section>
 </main>
-<footer class="muted">echoeye web ui &middot; stage a skeleton</footer>
+<footer class="muted">echoeye web ui &middot; M6</footer>
 </body>
 </html>
