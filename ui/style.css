@@ -1,12 +1,49 @@
-/* echoeye web ui — M6 stage b: tabs, tables, outcome colors. */
-:root { color-scheme: light dark; }
+/* echoeye web ui — M6: tabs, tables, forms, two themes, responsive.
+   Both color schemes live on custom properties: the dark set on :root,
+   the light set overrides under prefers-color-scheme: light. Every
+   rule below reads var(--...) only, so a theme can never end up half
+   applied (the stage-b login input kept a dark background under the
+   light scheme for exactly that reason). */
+:root {
+  color-scheme: light dark;
+  --bg: #12161d;
+  --fg: #d8dfe9;
+  --muted: #7d8a9c;
+  --line: #2a3240;
+  --panel: #1a2029;
+  --accent-fg: #12161d;
+  --accent-bg: #d8dfe9;
+  --ok: #7fd18a;
+  --fail: #e2778d;
+  --unknown: #7d8a9c;
+  --danger-bg: #52323c;
+  --danger-line: #6d4451;
+  --danger-fg: #d8dfe9;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f4f6f9;
+    --fg: #232a33;
+    --muted: #6b7684;
+    --line: #d4dae2;
+    --panel: #e8ecf2;
+    --accent-fg: #f4f6f9;
+    --accent-bg: #232a33;
+    --ok: #2c8a3d;
+    --fail: #b3324b;
+    --unknown: #6b7684;
+    --danger-bg: #f6e2e7;
+    --danger-line: #e3b8c3;
+    --danger-fg: #b3324b;
+  }
+}
 
 body {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   margin: 0;
   padding: 0 1rem;
-  background: #12161d;
-  color: #d8dfe9;
+  background: var(--bg);
+  color: var(--fg);
 }
 
 header {
@@ -14,7 +51,7 @@ header {
   align-items: baseline;
   gap: 1rem;
   flex-wrap: wrap;
-  border-bottom: 1px solid #2a3240;
+  border-bottom: 1px solid var(--line);
   padding: 0.5rem 0;
 }
 
@@ -23,43 +60,86 @@ h2 { font-size: 1rem; margin: 1.2rem 0 0.4rem; }
 
 main { padding: 0 0 1rem; }
 footer {
-  border-top: 1px solid #2a3240;
+  border-top: 1px solid var(--line);
   padding: 0.5rem 0;
   font-size: 0.8rem;
 }
 
-.muted { color: #7d8a9c; }
+.muted { color: var(--muted); }
 .hidden { display: none; }
+
+/* header: last-updated badge (red while a poll keeps failing) and the
+   logout form pushed to the right edge */
+#updated.fail { color: var(--fail); font-weight: bold; }
+#logout { margin-left: auto; }
+#logout button {
+  padding: 0.25rem 0.8rem;
+  font: inherit;
+  color: var(--accent-fg);
+  background: var(--accent-bg);
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+}
 
 /* tabs */
 #tabs { display: flex; gap: 0.4rem; padding: 0.6rem 0; }
 #tabs button {
   font: inherit;
   color: inherit;
-  background: #1a2029;
-  border: 1px solid #2a3240;
+  background: var(--panel);
+  border: 1px solid var(--line);
   border-radius: 4px;
   padding: 0.3rem 0.9rem;
   cursor: pointer;
 }
 #tabs button.active {
-  color: #12161d;
-  background: #d8dfe9;
-  border-color: #d8dfe9;
+  color: var(--accent-fg);
+  background: var(--accent-bg);
+  border-color: var(--accent-bg);
 }
 
-/* tables */
+/* table status filters (M6-d): same look as the tabs, smaller */
+.filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin: 0.2rem 0 0.4rem;
+  font-size: 0.85rem;
+}
+.filters button {
+  font: inherit;
+  font-size: 0.85rem;
+  color: inherit;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0.1rem 0.6rem;
+  cursor: pointer;
+}
+.filters button.active {
+  color: var(--accent-fg);
+  background: var(--accent-bg);
+  border-color: var(--accent-bg);
+}
+.count { display: block; font-size: 0.8rem; min-height: 1rem; }
+
+/* tables: each table sits in a .scroll wrapper so a narrow viewport
+   scrolls the table horizontally instead of overflowing the page */
+.scroll { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
 table.grid { border-collapse: collapse; margin: 0.3rem 0 0.8rem; }
 table.grid th, table.grid td {
-  border: 1px solid #2a3240;
+  border: 1px solid var(--line);
   padding: 0.25rem 0.6rem;
   text-align: left;
   font-size: 0.85rem;
+  white-space: nowrap;
 }
-table.grid th { color: #7d8a9c; font-weight: normal; }
-table.grid td.ok { color: #7fd18a; }
-table.grid td.fail { color: #e2778d; }
-table.grid td.unknown { color: #7d8a9c; }
+table.grid th { color: var(--muted); font-weight: normal; }
+table.grid td.ok { color: var(--ok); }
+table.grid td.fail { color: var(--fail); }
+table.grid td.unknown { color: var(--unknown); }
 
 /* liveness dot */
 .dot {
@@ -68,10 +148,29 @@ table.grid td.unknown { color: #7d8a9c; }
   height: 0.55rem;
   border-radius: 50%;
   margin-right: 0.45rem;
-  background: #7d8a9c;
+  background: var(--unknown);
 }
-.dot.ok { background: #7fd18a; }
-.dot.dead { background: #e2778d; }
+.dot.ok { background: var(--ok); }
+.dot.dead { background: var(--fail); }
+
+/* inputs + buttons: one look for the dashboard forms and the login */
+form.row input, .login input {
+  padding: 0.35rem 0.55rem;
+  font: inherit;
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+form.row button, #channel-del, .login button {
+  padding: 0.35rem 0.9rem;
+  font: inherit;
+  color: var(--accent-fg);
+  background: var(--accent-bg);
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+}
 
 /* login page (standalone form, no js) */
 .login main {
@@ -82,43 +181,8 @@ table.grid td.unknown { color: #7d8a9c; }
   display: flex;
   gap: 0.4rem;
 }
-.login input {
-  flex: 1;
-  padding: 0.4rem 0.6rem;
-  font: inherit;
-  color: inherit;
-  background: #1a2029;
-  border: 1px solid #2a3240;
-  border-radius: 4px;
-}
-.login button {
-  padding: 0.4rem 0.9rem;
-  font: inherit;
-  color: #12161d;
-  background: #d8dfe9;
-  border: none;
-  border-radius: 4px;
-  cursor: pointer;
-}
-
-@media (prefers-color-scheme: light) {
-  body { background: #f4f6f9; color: #232a33; }
-  header, footer { border-color: #d4dae2; }
-  .muted { color: #6b7684; }
-  #tabs button { background: #e8ecf2; border-color: #d4dae2; }
-  #tabs button.active { color: #f4f6f9; background: #232a33; border-color: #232a33; }
-  table.grid th, table.grid td { border-color: #d4dae2; }
-  table.grid th { color: #6b7684; }
-  table.grid td.ok { color: #2c8a3d; }
-  table.grid td.fail { color: #b3324b; }
-  .dot { background: #9aa5b1; }
-  .dot.ok { background: #2c8a3d; }
-  .dot.dead { background: #b3324b; }
-  form.row input, form.row button, button.del, #channel-del {
-    background: #e8ecf2; border-color: #d4dae2; color: #232a33;
-  }
-  ul.checks li { border-color: #d4dae2; }
-}
+.login input { flex: 1; padding: 0.4rem 0.6rem; }
+.login button { padding: 0.4rem 0.9rem; }
 
 /* M6 stage c: CRUD forms */
 form.row {
@@ -127,25 +191,8 @@ form.row {
   gap: 0.4rem;
   margin: 0.4rem 0;
 }
-form.row input {
-  padding: 0.35rem 0.55rem;
-  font: inherit;
-  color: inherit;
-  background: #1a2029;
-  border: 1px solid #2a3240;
-  border-radius: 4px;
-}
 form.row input[name="url"] { flex: 2 1 16rem; }
 form.row input[name="topic"] { flex: 1 1 10rem; }
-form.row button, #channel-del {
-  padding: 0.35rem 0.9rem;
-  font: inherit;
-  color: #12161d;
-  background: #d8dfe9;
-  border: none;
-  border-radius: 4px;
-  cursor: pointer;
-}
 #channel-del { margin-top: 0.2rem; }
 ul.checks {
   list-style: none;
@@ -157,17 +204,33 @@ ul.checks li {
   align-items: center;
   gap: 0.4rem;
   padding: 0.25rem 0;
-  border-bottom: 1px solid #2a3240;
+  border-bottom: 1px solid var(--line);
   word-break: break-all;
 }
 button.del {
   flex: none;
   padding: 0 0.5rem;
   font: inherit;
-  color: #d8dfe9;
-  background: #52323c;
-  border: 1px solid #6d4451;
+  color: var(--danger-fg);
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-line);
   border-radius: 4px;
   cursor: pointer;
 }
 
+/* M6-d responsive: phones and split panes get one column — forms stack
+   their fields, tables scroll inside their .scroll wrappers */
+@media (max-width: 900px) {
+  body { padding: 0 0.6rem; }
+  header { gap: 0.5rem; align-items: center; }
+  #logout { margin-left: 0; }
+  .login main { margin: 2rem auto; }
+  .login form, form.row { flex-direction: column; align-items: stretch; }
+  .login input, .login button, form.row input, form.row button {
+    flex: none;
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .scroll { overflow-x: auto; }
+  table.grid { width: 100%; }
+}

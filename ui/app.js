@@ -1,18 +1,40 @@
-// echoeye web ui — M6 stage b: the live dashboard.
-// Polls /api/ui/state + /api/ui/events every 5s and renders three
-// tabs: nodes (+ edges), checks (probe matrix), events. No build step,
-// no external libraries, no raw HTML injection — all DOM is built
-// through createElement/textContent, so untrusted strings (check
-// reasons, event details) can never inject markup (CSP: default-src
-// 'self').
+// echoeye web ui — M6: the live dashboard.
+// Polls /api/ui/state + /api/ui/events and renders three tabs: nodes
+// (+ edges), checks (probe matrix), events. No build step, no external
+// libraries, no raw HTML injection — all DOM is built through
+// createElement/textContent, so untrusted strings (check reasons,
+// event details) can never inject markup (CSP: default-src 'self').
+//
+// Stage d: the poll loop is a self-rescheduling setTimeout chain — a
+// hidden tab pauses it entirely (visibilitychange), a failing network
+// doubles the delay (backoff, capped), a success resets it. Tables
+// have status filters, the header has a logout form and a "last
+// updated" badge that turns red on errors.
 (function () {
   "use strict";
 
   var POLL_MS = 5000;
+  var POLL_MAX_MS = 60000;
+  var pollDelayMs = POLL_MS;
+  var pollTimer = null;
+  var pollInFlight = false;
+  var sessionLost = false; // a redirected poll = cookie gone, stop polling
+
+  // Status filters (M6-d): current choice per table, applied on
+  // every render (from cached data — switching never refetches).
+  var nodesFilter = "all";   // all | alive | quiet
+  var checksFilter = "all";  // all | fail | ok
+  var eventsFilter = "all";  // all | down | recovered
+
   // A node counts as alive when gossip saw it recently. Generous on
   // purpose: the default gossip interval is 10s, one lost round must
-  // not flip the dot. Stage d may refine (backoff-aware).
+  // not flip the dot.
   var ALIVE_AFTER_MS = 90000;
+
+  // The channel proxy's 502 text carries this marker when its own
+  // process's mesh API does not answer; the hint names the likely cause.
+  var MESH_UNREACHABLE_MARK = "mesh API unreachable";
+  var MESH_UNREACHABLE_HINT = " — меш-API этой ноды не отвечает: демон слушает порт из net.listen_port?";
 
   var state = null; // last /api/ui/state payload
   var events = [];  // last /api/ui/events payload (newest first)
@@ -20,6 +42,10 @@
   // ---------- tiny dom helpers ----------
 
   function $(id) { return document.getElementById(id); }
+  function setText(id, text) {
+    var el = $(id);
+    if (el) el.textContent = text;
+  }
   function clearEl(el) { while (el.firstChild) el.removeChild(el.firstChild); }
   function td(text, cls) {
     var t = document.createElement("td");
@@ -66,6 +92,13 @@
     }
     return "#" + id;
   }
+  // Human-facing error text: the server's explanation verbatim (the
+  // proxy relays the wire 409 text), plus the 502 hint when it applies.
+  function errMsg(e) {
+    var msg = e && e.message ? e.message : String(e);
+    if (msg.indexOf(MESH_UNREACHABLE_MARK) !== -1) msg += MESH_UNREACHABLE_HINT;
+    return msg;
+  }
 
   // ---------- tabs ----------
 
@@ -82,6 +115,37 @@
     }
   }
 
+  // ---------- filters ----------
+
+  var FILTER_ATTRS = ["data-nodes-filter", "data-checks-filter", "data-events-filter"];
+
+  function setFilter(attr, value) {
+    var btns = document.querySelectorAll("[" + attr + "]");
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].className = btns[i].getAttribute(attr) === value ? "active" : "";
+    }
+    if (attr === "data-nodes-filter") nodesFilter = value;
+    else if (attr === "data-checks-filter") checksFilter = value;
+    else eventsFilter = value;
+    renderAll();
+  }
+  function wireFilters() {
+    for (var a = 0; a < FILTER_ATTRS.length; a++) {
+      var btns = document.querySelectorAll("[" + FILTER_ATTRS[a] + "]");
+      for (var i = 0; i < btns.length; i++) {
+        (function (btn, attr) {
+          btn.addEventListener("click", function () { setFilter(attr, btn.getAttribute(attr)); });
+        })(btns[i], FILTER_ATTRS[a]);
+      }
+    }
+  }
+  // "показано X из Y" caption under a filtered table (hidden on "all")
+  function countCaption(id, shown, total, filtered) {
+    var el = $(id);
+    if (!el) return;
+    el.textContent = filtered ? "показано " + shown + " из " + total : "";
+  }
+
   // ---------- renderers ----------
 
   function renderHeader() {
@@ -90,7 +154,7 @@
     if (state.parent !== null && state.parent !== undefined) {
       parts.push("parent: " + nodeName(state.nodes || [], state.parent));
     }
-    $("node").textContent = parts.join(" · ");
+    setText("node", parts.join(" · "));
 
     var ch = state.channels;
     var line = "канал: ";
@@ -102,7 +166,7 @@
       line += ch.channel.kind + " " + ch.channel.url +
         " topic " + ch.channel.topic + " (version " + ch.version + ")";
     }
-    $("channel").textContent = line;
+    setText("channel", line);
   }
 
   function renderNodes() {
@@ -117,12 +181,15 @@
 
     var tbody = $("nodes-body");
     clearEl(tbody);
-    if (!nodes.length) { emptyRow(tbody, "нод нет", 4); return; }
+    var shown = 0;
     for (var j = 0; j < nodes.length; j++) {
       var n = nodes[j];
       var seenAt = lastSeen[n.id] || null;
       var age = seenAt !== null ? (state.now_ms - seenAt) : null;
       var alive = age !== null && age < ALIVE_AFTER_MS;
+      if (nodesFilter === "alive" && !alive) continue;
+      if (nodesFilter === "quiet" && alive) continue;
+      shown++;
       var nameCell = td(n.name + " (#" + n.id + ")" + (n.id === state.from ? " · это мы" : ""));
       var dot = document.createElement("span");
       dot.className = "dot " + (alive ? "ok" : "dead");
@@ -135,6 +202,10 @@
         td(alive ? "живой" : "тихая", alive ? "ok" : "fail")
       ]));
     }
+    if (!shown) {
+      emptyRow(tbody, nodes.length ? "под фильтр ничего не подходит" : "нод нет", 4);
+    }
+    countCaption("nodes-count", shown, nodes.length, nodesFilter !== "all");
 
     var etbody = $("edges-body");
     clearEl(etbody);
@@ -148,6 +219,20 @@
         td(e.latency_ms === null || e.latency_ms === undefined ? "—" : e.latency_ms + " мс")
       ]));
     }
+  }
+
+  // Row class of one check across all nodes: 0 = some probe fails,
+  // 1 = no failures but unknown cells, 2 = every cell ok. Drives the
+  // fail-first sort order and the "с ошибками / без ошибок" filters.
+  function checkRank(latest, checkId, nodes) {
+    var rank = 2;
+    for (var i = 0; i < nodes.length; i++) {
+      var probe = latest[checkId + "\u0000" + nodes[i]];
+      var status = probe && probe.outcome ? probe.outcome.status : null;
+      if (status === "fail") return 0;
+      if (status !== "ok") rank = 1;
+    }
+    return rank;
   }
 
   function renderChecks() {
@@ -168,8 +253,14 @@
       checkIds[pr.check_id] = true;
       nodeIds[pr.node_id] = true;
     }
-    var checks = Object.keys(checkIds).sort();
     var nodes = Object.keys(nodeIds).map(Number).sort(function (a, b) { return a - b; });
+    var checks = Object.keys(checkIds).sort();
+    var ranks = {};
+    for (var r = 0; r < checks.length; r++) ranks[checks[r]] = checkRank(latest, checks[r], nodes);
+    // failing checks first, then unknown-carrying, then clean; by name inside a class
+    checks.sort(function (a, b) {
+      return ranks[a] - ranks[b] || (a < b ? -1 : a > b ? 1 : 0);
+    });
 
     var head = $("checks-head");
     clearEl(head);
@@ -182,9 +273,13 @@
 
     var tbody = $("checks-body");
     clearEl(tbody);
-    if (!checks.length) { emptyRow(tbody, "нет данных чеков", 1 + Math.max(1, nodes.length)); return; }
+    var shown = 0;
     for (var c = 0; c < checks.length; c++) {
-      var cells = [td(checks[c])];
+      var rank = ranks[checks[c]];
+      if (checksFilter === "fail" && rank !== 0) continue;
+      if (checksFilter === "ok" && rank === 0) continue;
+      shown++;
+      var cells = [td(checks[c], rank === 0 ? "fail" : rank === 1 ? "unknown" : "ok")];
       for (var m = 0; m < nodes.length; m++) {
         var probe = latest[checks[c] + "\u0000" + nodes[m]];
         if (!probe) {
@@ -208,15 +303,22 @@
       }
       tbody.appendChild(tr(cells));
     }
+    if (!shown) {
+      emptyRow(tbody, checks.length ? "под фильтр ничего не подходит" : "нет данных чеков", 1 + Math.max(1, nodes.length));
+    }
+    countCaption("checks-count", shown, checks.length, checksFilter !== "all");
   }
 
   function renderEvents() {
     var tbody = $("events-body");
     clearEl(tbody);
-    if (!events.length) { emptyRow(tbody, "событий нет", 4); return; }
+    var shown = 0;
     for (var i = 0; i < events.length; i++) {
       var ev = events[i];
       var down = ev.change === "down";
+      if (eventsFilter === "down" && !down) continue;
+      if (eventsFilter === "recovered" && ev.change !== "recovered") continue;
+      shown++;
       tbody.appendChild(tr([
         td(fmtTime(ev.at_ms)),
         td(ev.target),
@@ -224,34 +326,99 @@
         td(ev.detail)
       ]));
     }
+    if (!shown) {
+      emptyRow(tbody, events.length ? "под фильтр ничего не подходит" : "событий нет", 4);
+    }
+    countCaption("events-count", shown, events.length, eventsFilter !== "all");
   }
 
-  // ---------- poll loop ----------
+  function renderAll() {
+    renderHeader();
+    renderNodes();
+    renderChecks();
+    renderCheckList();
+    renderEvents();
+  }
+
+  // ---------- poll loop (M6-d) ----------
+  //
+  // poll() runs, then schedules itself with pollDelayMs: 5s normally,
+  // doubled after every failure up to 60s, reset by any success. The
+  // in-flight guard makes an overlapping call a no-op (the running one
+  // will reschedule), a hidden tab cancels the pending timer outright
+  // and the visibilitychange handler restarts the chain immediately.
+
+  function schedule(delayMs) {
+    if (pollTimer !== null) window.clearTimeout(pollTimer);
+    pollTimer = window.setTimeout(poll, delayMs);
+  }
 
   function fetchJson(url) {
     return fetch(url, { credentials: "same-origin" }).then(function (r) {
+      // the cookie guard answers 303 /ui/login; a followed redirect with
+      // an HTML body means the session is gone, not "broken json"
+      if (r.redirected && r.url.indexOf("/ui/login") !== -1) {
+        var gone = new Error("сессия закончилась — войдите заново");
+        gone.sessionLost = true;
+        throw gone;
+      }
       if (!r.ok) throw new Error("HTTP " + r.status + " " + url);
       return r.json();
     });
   }
 
+  function setBadge(text, fail) {
+    var el = $("updated");
+    if (!el) return;
+    el.textContent = text;
+    el.className = fail ? "fail" : "muted";
+  }
+
   function poll() {
+    pollTimer = null;
+    if (pollInFlight || sessionLost) return;
+    if (document.hidden) return; // paused; visibilitychange resumes the chain
+    pollInFlight = true;
     var t = new Date();
     Promise.all([fetchJson("/api/ui/state"), fetchJson("/api/ui/events")])
       .then(function (rs) {
+        pollDelayMs = POLL_MS;
         state = rs[0];
         events = rs[1].events || [];
-        renderHeader();
-        renderNodes();
-        renderChecks();
-        renderCheckList();
-        renderEvents();
-        $("updated").textContent = "обновлено " + t.toLocaleTimeString();
+        renderAll();
+        setBadge("обновлено " + t.toLocaleTimeString(), false);
       })
       .catch(function (e) {
-        $("updated").textContent = "ошибка обновления: " + e.message;
+        if (e && e.sessionLost) {
+          // stop polling, clear the dashboard, go to the login page
+          sessionLost = true;
+          state = null;
+          events = [];
+          renderAll();
+          setBadge(e.message, true);
+          window.location.assign("/ui/login");
+          return;
+        }
+        pollDelayMs = Math.min(pollDelayMs * 2, POLL_MAX_MS);
+        setBadge("ошибка обновления: " + errMsg(e) +
+          " · повтор через " + Math.round(pollDelayMs / 1000) + " с", true);
+      })
+      .then(function () {
+        pollInFlight = false;
+        schedule(pollDelayMs);
       });
   }
+
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+      if (pollTimer !== null) {
+        window.clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    } else {
+      schedule(0); // back on screen: refresh right away
+    }
+  });
 
   // ---------- stage c: CRUD (checks + channel) ----------
 
@@ -265,6 +432,9 @@
       opts.body = JSON.stringify(body);
     }
     return fetch(url, opts).then(function (r) {
+      if (r.redirected && r.url.indexOf("/ui/login") !== -1) {
+        throw new Error("сессия закончилась — войдите заново");
+      }
       return r.text().then(function (text) {
         if (!r.ok) throw new Error(text || ("HTTP " + r.status));
         return text;
@@ -300,10 +470,10 @@
       b.title = "удалить чек " + checks[i].name;
       (function (name) {
         b.addEventListener("click", function () {
-          $("check-msg").textContent = "удаляю " + name + "…";
+          setText("check-msg", "удаляю " + name + "…");
           sendJson("/api/ui/checks?name=" + encodeURIComponent(name), "DELETE", null)
-            .then(function () { $("check-msg").textContent = "чек " + name + " удалён"; poll(); })
-            .catch(function (e) { $("check-msg").textContent = "ошибка: " + e.message; });
+            .then(function () { setText("check-msg", "чек " + name + " удалён"); schedule(0); })
+            .catch(function (e) { setText("check-msg", "ошибка: " + errMsg(e)); });
         });
       })(checks[i].name);
       item.appendChild(b);
@@ -332,14 +502,14 @@
       if (expect !== null) spec.expect = Number(expect);
       if (interval !== null) spec.interval = Number(interval);
       if (timeout !== null) spec.timeout = Number(timeout);
-      $("check-msg").textContent = "сохраняю чек " + spec.name + "…";
+      setText("check-msg", "сохраняю чек " + spec.name + "…");
       sendJson("/api/ui/checks", "PUT", spec)
         .then(function () {
-          $("check-msg").textContent = "чек " + spec.name + " сохранён, движок перезапущен";
+          setText("check-msg", "чек " + spec.name + " сохранён, движок перезапущен");
           form.reset();
-          poll();
+          schedule(0);
         })
-        .catch(function (e) { $("check-msg").textContent = "ошибка: " + e.message; });
+        .catch(function (e) { setText("check-msg", "ошибка: " + errMsg(e)); });
     });
   }
 
@@ -357,23 +527,23 @@
       var pr = formValue(form, "priority_recovered");
       if (pd !== null) channel.priority_down = Number(pd);
       if (pr !== null) channel.priority_recovered = Number(pr);
-      $("channel-msg").textContent = "устанавливаю канал…";
+      setText("channel-msg", "устанавливаю канал…");
       sendJson("/api/ui/channel", "POST", channel)
         .then(function () {
-          $("channel-msg").textContent = "канал установлен";
+          setText("channel-msg", "канал установлен");
           form.reset();
-          poll();
+          schedule(0);
         })
-        .catch(function (e) { $("channel-msg").textContent = "ошибка: " + e.message; });
+        .catch(function (e) { setText("channel-msg", "ошибка: " + errMsg(e)); });
     });
 
     var del = $("channel-del");
     if (!del) return;
     del.addEventListener("click", function () {
-      $("channel-msg").textContent = "удаляю канал…";
+      setText("channel-msg", "удаляю канал…");
       sendJson("/api/ui/channel", "DELETE", null)
-        .then(function () { $("channel-msg").textContent = "канал удалён"; poll(); })
-        .catch(function (e) { $("channel-msg").textContent = "ошибка: " + e.message; });
+        .then(function () { setText("channel-msg", "канал удалён"); schedule(0); })
+        .catch(function (e) { setText("channel-msg", "ошибка: " + errMsg(e)); });
     });
   }
 
@@ -386,8 +556,8 @@
     })(buttons[b]);
   }
   showTab("nodes");
+  wireFilters();
   wireCheckForm();
   wireChannelForm();
-  poll();
-  window.setInterval(poll, POLL_MS);
+  poll(); // the chain reschedules itself — no fixed-interval timer
 })();

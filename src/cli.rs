@@ -199,7 +199,8 @@ pub async fn run(dir: &str) -> Result<()> {
 /// resolve immediately (busy-loop instead of shutdown). NB: the handle
 /// is process-global, so one process runs one engine at a time — true
 /// for the daemon; tests that exercise real engines keep to one at a
-/// time (the stage-c webui test is the only one).
+/// time (the webui tests going through the check CRUD queue on a
+/// shared test lock, see `ENGINE_TESTS` in webui.rs).
 static CHECK_ENGINE_SHUTDOWN: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>> =
     std::sync::Mutex::new(None);
 

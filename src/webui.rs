@@ -36,6 +36,7 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Sha256;
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -46,8 +47,16 @@ type HmacSha256 = Hmac<Sha256>;
 const SESSION_COOKIE: &str = "em_session";
 const SESSION_MAX_AGE_SECS: u64 = 8 * 3600;
 /// Domain separation for the session HMAC (never collides with the
-/// inter-node token scheme, which hashes period indices).
-const SESSION_MAC_PREFIX: &[u8] = b"em-webui-session-v1:";
+/// inter-node token scheme, which hashes period indices). Bumped to
+/// `-v2:` in M6-d: the MAC now also binds a per-login session id, so
+/// one session can be revoked without killing the others — v1 cookies
+/// die on the prefix change alone (salt is fresh per start anyway).
+const SESSION_MAC_PREFIX: &[u8] = b"em-webui-session-v2:";
+/// Soft cap on remembered sessions: logins without logouts slowly grow
+/// the book (cookies expire at 8h, a restart empties it), an
+/// unbounded set would be a cheap memory leak for a script hammering
+/// the login with the right secret.
+const SESSIONS_CAP: usize = 1024;
 /// Consecutive failed logins answered instantly before the delay ladder
 /// kicks in (the 4th failure is the first delayed one).
 const LOGIN_FREE_FAILS: u32 = 3;
@@ -99,38 +108,72 @@ const LOGIN_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
-// ---------- session tokens ----------
+// ---------- session tokens (M6-d v2: per-session ids + revocation) ----------
 
-/// Session cookie value: HMAC(secret, per-start salt), first 16 bytes hex.
-fn session_token(secret: &str, salt: &str) -> String {
+/// Session cookie value: `hex(HMAC(secret, prefix:salt:sid))[..16]` +
+/// `"."` + the session id in 16 hex chars, e.g.
+/// `a1b2….c0ffee…`. The id travels in clear (it is not a secret —
+/// only the MAC is) so the server knows WHICH session a cookie
+/// claims and can revoke exactly that one on logout.
+fn session_token(secret: &str, salt: &str, sid: u64) -> String {
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
         .expect("HMAC accepts any key length");
     mac.update(SESSION_MAC_PREFIX);
     mac.update(salt.as_bytes());
+    mac.update(&sid.to_be_bytes());
     let out = mac.finalize().into_bytes();
     hex::encode(&out[..16])
+}
+
+/// Split a cookie value into its two parts: the MAC half (everything
+/// before the LAST `.`) and the session id it claims (16 lowercase
+/// hex chars after it). Malformed cookies answer None — treated as
+/// "no session". The MAC half is what gets verified, the id is what
+/// the book knows — see [`WebUi::session_ok`].
+fn split_session(presented: &str) -> Option<(&str, u64)> {
+    let (mac, sid_hex) = presented.rsplit_once('.')?;
+    if sid_hex.len() != 16 || !sid_hex.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')) {
+        return None;
+    }
+    Some((mac, u64::from_str_radix(sid_hex, 16).ok()?))
+}
+
+/// The session id a cookie claims (convenience over [`split_session`]).
+fn session_sid(presented: &str) -> Option<u64> {
+    split_session(presented).map(|(_, sid)| sid)
 }
 
 /// Verify a presented cookie value in constant time. `verify_slice`
 /// (the MAC trait's CT compare) insists on a FULL-length tag, so with
 /// our truncated 16-byte tokens the honest equivalent is a
 /// `constant_time_eq` on the hex renderings — hex maps 4 bits per
-/// char, no secret-dependent branching.
-fn verify_session(secret: &str, salt: &str, presented: &str) -> bool {
-    let expected = session_token(secret, salt);
+/// char, no secret-dependent branching. Revocation (the id no longer
+/// being in the book) short-circuits BEFORE the MAC work: membership
+/// of a 64-bit random id is not a secret.
+fn verify_session(secret: &str, salt: &str, sid: u64, presented: &str) -> bool {
+    let expected = session_token(secret, salt, sid);
     crypto::constant_time_eq(expected.as_bytes(), presented.as_bytes())
 }
 
 // ---------- webui state ----------
 
+/// Live sessions: the random per-start salt (restart = every cookie
+/// dies, as in M6-a) plus the set of currently-valid session ids.
+/// Login inserts an id, [`logout`] removes exactly that id — instant,
+/// per-session revocation (PLAN M6-d: "старый cookie больше не пускает").
+struct SessionBook {
+    salt: String,
+    active: HashSet<u64>,
+}
+
 /// Per-start web UI state: the owning node (secret lives in its config),
-/// the random session salt, the login rate-limit ladder and the M6-c
-/// CRUD plumbing: a short-timeout HTTP client plus the loopback address
-/// of THIS process's mesh API (the channel proxy posts to the real
-/// wire route, see [`proxy_wire`]).
+/// the session book (salt + revocable ids), the login rate-limit ladder
+/// and the M6-c CRUD plumbing: a short-timeout HTTP client plus the
+/// loopback address of THIS process's mesh API (the channel proxy
+/// posts to the real wire route, see [`proxy_wire`]).
 pub struct WebUi {
     pub node: Arc<NodeState>,
-    salt: String,
+    sessions: Mutex<SessionBook>,
     gate: Mutex<LoginGate>,
     /// Loopback `host:port` of this process's mesh listener
     /// (`net.listen_port` by default; tests inject their ephemeral
@@ -167,7 +210,10 @@ impl WebUi {
     fn with_wire(node: Arc<NodeState>, wire_addr: String) -> Self {
         Self {
             node,
-            salt: crypto::random_hex(16),
+            sessions: Mutex::new(SessionBook {
+                salt: crypto::random_hex(16),
+                active: HashSet::new(),
+            }),
             gate: Mutex::new(LoginGate::default()),
             wire_addr,
             http: reqwest::Client::builder()
@@ -184,8 +230,45 @@ impl WebUi {
         self.node.cfg.read().unwrap().auth.network_secret.clone()
     }
 
+    /// Mint a fresh session: a random id remembered in the book plus
+    /// the cookie value binding it. Returns the cookie VALUE (the
+    /// caller wraps it in attributes).
+    fn mint_session(&self) -> String {
+        let secret = self.secret();
+        let mut book = self.sessions.lock().unwrap();
+        if book.active.len() >= SESSIONS_CAP {
+            // paranoid reset: 1024 concurrent operator sessions is not
+            // a real dashboard workload, it is a script
+            tracing::warn!("webui session book over cap, dropping all sessions");
+            book.active.clear();
+        }
+        let sid = loop {
+            let sid = u64::from_str_radix(&crypto::random_hex(8), 16)
+                .expect("hex parses back to u64");
+            if book.active.insert(sid) {
+                break sid;
+            }
+        };
+        session_token(&secret, &book.salt, sid) + "." + &format!("{sid:016x}")
+    }
+
+    /// Revoke one session id (logout): its cookie dies instantly;
+    /// every OTHER session keeps working.
+    fn revoke(&self, sid: u64) {
+        self.sessions.lock().unwrap().active.remove(&sid);
+    }
+
     fn session_ok(&self, presented: &str) -> bool {
-        verify_session(&self.secret(), &self.salt, presented)
+        let Some((mac, sid)) = split_session(presented) else {
+            return false;
+        };
+        let secret = self.secret();
+        let book = self.sessions.lock().unwrap();
+        if !book.active.contains(&sid) {
+            return false; // logged out (or minted before a restart)
+        }
+        // only the MAC half is compared — the id half is public
+        verify_session(&secret, &book.salt, sid, mac)
     }
 
     fn login_succeeded(&self) {
@@ -261,7 +344,7 @@ async fn login_submit(State(web): State<Arc<WebUi>>, headers: HeaderMap, body: B
     let want = web.secret();
     if crypto::constant_time_eq(given.as_bytes(), want.as_bytes()) {
         web.login_succeeded();
-        let token = session_token(&want, &web.salt);
+        let token = web.mint_session();
         let cookie = format!(
             "{SESSION_COOKIE}={token}; Path=/; Max-Age={SESSION_MAX_AGE_SECS}; HttpOnly; SameSite=Strict"
         );
@@ -285,6 +368,42 @@ async fn login_submit(State(web): State<Arc<WebUi>>, headers: HeaderMap, body: B
         tokio::time::sleep(delay).await;
         (StatusCode::UNAUTHORIZED, "wrong secret").into_response()
     }
+}
+
+/// The `em_session` cookie value from a request, if presented.
+fn presented_cookie(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|cookies| {
+            cookies
+                .split(';')
+                .map(str::trim)
+                .find_map(|c| c.strip_prefix(&format!("{SESSION_COOKIE}=")))
+        })
+        .map(str::to_string)
+}
+
+/// `POST /ui/logout` (M6-d): revoke THIS session id in the book — the
+/// old cookie is refused from the next request on, other sessions
+/// survive — and clear the cookie in the browser. 303 to the login
+/// page works without JS; the dashboard's logout button also just
+/// posts here and then navigates. The dead-cookie-clearing header is
+/// the same attribute set as login, with Max-Age=0.
+async fn logout_submit(State(web): State<Arc<WebUi>>, headers: HeaderMap) -> Response {
+    if let Some(sid) = presented_cookie(&headers).as_deref().and_then(session_sid) {
+        web.revoke(sid);
+        tracing::info!("webui session revoked via logout");
+    }
+    let mut resp = Redirect::to("/ui/login").into_response();
+    if let Ok(v) = format!(
+        "{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
+    )
+    .parse()
+    {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    resp
 }
 
 fn parse_secret(headers: &HeaderMap, body: &[u8]) -> Option<String> {
@@ -405,14 +524,61 @@ struct UiState {
     channels: Option<UiChannels>,
 }
 
-/// Mask the channel state for the browser (topic only; url/priorities
-/// are operator settings, not credentials).
+/// Mask any `user:pass@` credentials inside a URL for browser
+/// display (M6-d): the userinfo segment of the authority (between
+/// `://` and the first `/?#`) becomes `***@`. Only the DISPLAY is
+/// masked — specs on disk and the engine keep the full url, the mask
+/// is applied strictly at the serialization boundary, same rule as
+/// [`mask_topic`]. A `@` later in the path/query is not touched.
+fn mask_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string(); // not a scheme'd url — nothing to mask
+    };
+    let auth_start = scheme_end + 3;
+    let auth_end = url[auth_start..]
+        .find(['/', '?', '#'])
+        .map(|i| auth_start + i)
+        .unwrap_or(url.len());
+    match url[auth_start..auth_end].rfind('@') {
+        Some(at) => {
+            // rfind: tolerant browsers split at the LAST '@' of the
+            // authority, everything before it is userinfo
+            let mut out = String::with_capacity(url.len());
+            out.push_str(&url[..auth_start]);
+            out.push_str("***@");
+            out.push_str(&url[auth_start + at + 1..]);
+            out
+        }
+        None => url.to_string(),
+    }
+}
+
+/// This node's `[[checks]]` specs with urls masked for display
+/// ([`mask_url`]) — the dashboard's check list shows where a check
+/// points, never the credentials inside it.
+fn masked_checks(node: &NodeState) -> Vec<HttpCheckSpec> {
+    node.cfg
+        .read()
+        .unwrap()
+        .checks
+        .iter()
+        .map(|c| {
+            let mut m = c.clone();
+            m.url = mask_url(&m.url);
+            m
+        })
+        .collect()
+}
+
+/// Mask the channel state for the browser: topic by the daemon rule,
+/// url credentials by [`mask_url`] (an ntfy url often embeds
+/// `user:token@`); priorities are operator settings, not credentials.
 fn mask_channels(state: Option<ChannelState>) -> Option<UiChannels> {
     let st = state?;
     let channel = st.channel.as_ref().map(
         |DeliveryChannel::Ntfy { url, topic, priority_down, priority_recovered }| UiChannel {
             kind: "ntfy",
-            url: url.clone(),
+            url: mask_url(url),
             topic: mask_topic(topic),
             priority_down: *priority_down,
             priority_recovered: *priority_recovered,
@@ -452,7 +618,7 @@ async fn ui_state(State(web): State<Arc<WebUi>>) -> Response {
         seen: snap.seen,
         units: snap.units,
         docker: snap.docker,
-        checks: web.node.cfg.read().unwrap().checks.clone(),
+        checks: masked_checks(&web.node),
         channels: mask_channels(snap.channels),
     })
 }
@@ -590,10 +756,10 @@ async fn ui_channel_clear(State(web): State<Arc<WebUi>>) -> Response {
 }
 
 /// Reply payload of the check CRUD routes: the resulting local spec
-/// list, so the UI can re-render its forms from one round trip.
+/// list (urls masked — same boundary as [`crate::webui::ui_state`]),
+/// so the UI can re-render its forms from one round trip.
 fn checks_reply(node: &NodeState) -> Response {
-    let checks = node.cfg.read().unwrap().checks.clone();
-    api_json(json!({ "ok": true, "checks": checks }))
+    api_json(json!({ "ok": true, "checks": masked_checks(node) }))
 }
 
 /// `PUT /api/ui/checks` (cookie session): upsert ONE check in the
@@ -674,17 +840,9 @@ async fn ui_check_delete(
 /// Cookie gate for `/ui` pages and assets: no valid `em_session` cookie
 /// → 303 to the login page. The login route itself stays public.
 async fn cookie_guard(State(web): State<Arc<WebUi>>, req: Request, next: Next) -> Response {
-    let presented = req
-        .headers()
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|cookies| {
-            cookies
-                .split(';')
-                .map(str::trim)
-                .find_map(|c| c.strip_prefix(&format!("{SESSION_COOKIE}=")))
-        });
-    let ok = presented.map(|token| web.session_ok(token)).unwrap_or(false);
+    let ok = presented_cookie(req.headers())
+        .map(|token| web.session_ok(&token))
+        .unwrap_or(false);
     if ok {
         next.run(req).await
     } else {
@@ -694,10 +852,18 @@ async fn cookie_guard(State(web): State<Arc<WebUi>>, req: Request, next: Next) -
 
 /// CSP on every webui response (pages, assets, redirects alike) — one
 /// header, enforced browser-side even though everything is same-origin.
+/// M6-d: also stamps `Cache-Control: no-store` on EVERYTHING this
+/// router serves — the explicit `api_json`/`page` calls cover the
+/// happy paths, the layer additionally catches plain-text error
+/// replies (400/409/502) and guard redirects, so no /api/ui/* or /ui/*
+/// response is ever cacheable (PLAN M6-d).
 async fn csp_middleware(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
-    resp.headers_mut()
-        .insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static(CSP));
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static(CSP));
+    if let axum::http::header::Entry::Vacant(slot) = headers.entry(header::CACHE_CONTROL) {
+        slot.insert(header::HeaderValue::from_static("no-store"));
+    }
     resp
 }
 
@@ -722,7 +888,7 @@ pub fn router_with_wire(node: Arc<NodeState>, wire_addr: String) -> Router {
         .route("/ui", get(index_page))
         .route("/ui/", get(index_page))
         .route("/ui/app.js", get(app_js))
-        .route("/ui/style.css", get(style_css))
+        .route("/ui/logout", axum::routing::post(logout_submit))
         .route("/api/ui/state", get(ui_state))
         .route("/api/ui/events", get(ui_events))
         .route(
@@ -737,8 +903,13 @@ pub fn router_with_wire(node: Arc<NodeState>, wire_addr: String) -> Router {
             web.clone(),
             cookie_guard,
         ));
+    // The stylesheet is public: the (public) login page links it, and a
+    // guard 303 there hands the browser HTML instead of CSS — the sign-in
+    // form rendered unstyled (found by the M6-d browser check). It is a
+    // static asset carrying no data.
     Router::new()
         .route("/ui/login", get(login_page).post(login_submit))
+        .route("/ui/style.css", get(style_css))
         .merge(guarded)
         .layer(axum::middleware::from_fn(csp_middleware))
         .with_state(web)
@@ -804,18 +975,31 @@ mod tests {
     // ---------- unit: session token ----------
 
     #[test]
-    fn session_token_is_bound_to_secret_and_salt() {
-        let a = session_token("s1", "salt-a");
+    fn session_token_is_bound_to_secret_salt_and_sid() {
+        let a = session_token("s1", "salt-a", 7);
         assert_eq!(a.len(), 32, "hex of the first 16 MAC bytes");
-        assert_eq!(a, session_token("s1", "salt-a"), "deterministic");
-        assert_ne!(a, session_token("s2", "salt-a"), "secret-bound");
-        assert_ne!(a, session_token("s1", "salt-b"), "salt-bound (per start)");
+        assert_eq!(a, session_token("s1", "salt-a", 7), "deterministic");
+        assert_ne!(a, session_token("s2", "salt-a", 7), "secret-bound");
+        assert_ne!(a, session_token("s1", "salt-b", 7), "salt-bound (per start)");
+        assert_ne!(a, session_token("s1", "salt-a", 8), "sid-bound (per login)");
 
-        assert!(verify_session("s1", "salt-a", &a));
-        assert!(!verify_session("s2", "salt-a", &a));
-        assert!(!verify_session("s1", "salt-a", "deadbeefdeadbeefdeadbeefdeadbeef"));
-        assert!(!verify_session("s1", "salt-a", ""));
-        assert!(!verify_session("s1", "salt-a", "zz"), "non-hex rejected");
+        assert!(verify_session("s1", "salt-a", 7, &a));
+        assert!(!verify_session("s2", "salt-a", 7, &a));
+        assert!(!verify_session("s1", "salt-a", 8, &a), "wrong sid claim");
+        assert!(!verify_session("s1", "salt-a", 7, "deadbeefdeadbeefdeadbeefdeadbeef"));
+        assert!(!verify_session("s1", "salt-a", 7, ""));
+        assert!(!verify_session("s1", "salt-a", 7, "zz"), "non-hex rejected");
+    }
+
+    /// The cookie-carried session id parses back out — and junk does
+    /// not (the guard treats that as "no session").
+    #[test]
+    fn session_sid_extracts_the_cookie_tail() {
+        assert_eq!(session_sid(&format!("{}.00000000000000ff", session_token("s", "t", 1))), Some(0xff));
+        assert_eq!(session_sid("abc.def"), None, "sid part must be 16 hex chars");
+        assert_eq!(session_sid("abc.DEAD0000000000ff"), None, "uppercase is not our format");
+        assert_eq!(session_sid("nodot"), None);
+        assert_eq!(session_sid(""), None);
     }
 
     // ---------- unit: rate-limit ladder ----------
@@ -1005,12 +1189,17 @@ mod tests {
         let body = r.text().await.unwrap();
         assert!(body.contains(r#"action="/ui/login""#), "form posts to the login route");
 
-        // assets are gated: no cookie -> 303 to login
-        for path in ["/ui/app.js", "/ui/style.css"] {
-            let r = c.get(format!("{base}{path}")).send().await.unwrap();
-            assert_eq!(r.status(), 303, "{path} gated");
-            assert_eq!(r.headers().get(reqwest::header::LOCATION).unwrap(), "/ui/login");
-        }
+        // the script is gated: no cookie -> 303 to login
+        let r = c.get(format!("{base}/ui/app.js")).send().await.unwrap();
+        assert_eq!(r.status(), 303, "/ui/app.js gated");
+        assert_eq!(r.headers().get(reqwest::header::LOCATION).unwrap(), "/ui/login");
+
+        // the stylesheet is public: the login page links it (a gated css
+        // would leave the sign-in form unstyled — M6-d browser check)
+        let r = c.get(format!("{base}/ui/style.css")).send().await.unwrap();
+        assert_eq!(r.status(), 200, "/ui/style.css public for the login page");
+        assert_eq!(r.headers().get(reqwest::header::CACHE_CONTROL).unwrap(), "no-store");
+        assert!(r.headers().get(reqwest::header::CONTENT_SECURITY_POLICY).is_some());
 
         // garbage cookie does not pass either
         let r = c
@@ -1101,6 +1290,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The check-engine handle is process-global (`cli::CHECK_ENGINE_
+    /// SHUTDOWN`): a test that restarts the engine through PUT/DELETE
+    /// `/api/ui/checks` stops the engine of any OTHER such test running
+    /// at the same time. Every engine-touching webui test therefore
+    /// holds this lock for its whole body (tokio Mutex: the guard
+    /// lives across awaits).
+    static ENGINE_TESTS: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+    async fn engine_slot() -> tokio::sync::MutexGuard<'static, ()> {
+        ENGINE_TESTS.get_or_init(|| tokio::sync::Mutex::new(())).lock().await
     }
 
     /// Fake-node smoke + secret stripping: a peer carrying key material
@@ -1444,6 +1645,7 @@ mod tests {
     /// dashboard state.
     #[tokio::test]
     async fn check_crud_updates_disk_config_and_engine_picks_it_up() {
+        let _engine = engine_slot().await; // both PUT and DELETE restart the global engine
         let dir = tmp("crud");
 
         // a local always-ok target (checks.rs test pattern)
@@ -1610,6 +1812,428 @@ mod tests {
         assert!(html.contains("id=\"channel-set\""), "channel form present");
         assert!(html.contains("чеки применяются на этой ноде"), "the local-apply caveat is shown");
         assert!(!html.contains("<script>"), "no inline scripts (CSP)");
+    }
+
+    // ---------- stage d: logout + url masks + cache ----------
+
+    /// M6-d criterion: logout REALLY logs out — the revoked cookie is
+    /// refused from the very next request, while a DIFFERENT session
+    /// (another tab / operator) keeps working: revocation is
+    /// per-session, not a global salt bump.
+    #[tokio::test]
+    async fn logout_invalidates_the_old_cookie_only() {
+        let base = spawn(router(node())).await;
+        let c = client();
+        let cookie1 = session(&base, &c).await;
+        let cookie2 = session(&base, &c).await;
+        assert_ne!(cookie1, cookie2, "each login mints its own session id");
+
+        for cookie in [&cookie1, &cookie2] {
+            let r = c
+                .get(format!("{base}/ui/"))
+                .header(reqwest::header::COOKIE, cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200, "both sessions work before logout");
+        }
+
+        let r = c
+            .post(format!("{base}/ui/logout"))
+            .header(reqwest::header::COOKIE, &cookie1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 303, "logout redirects to the login page");
+        assert_eq!(r.headers().get(reqwest::header::LOCATION).unwrap(), "/ui/login");
+        let set_cookie = r.headers().get(reqwest::header::SET_COOKIE).unwrap().to_str().unwrap();
+        assert!(set_cookie.contains("Max-Age=0"), "the browser cookie is cleared: {set_cookie}");
+
+        let r = c
+            .get(format!("{base}/ui/"))
+            .header(reqwest::header::COOKIE, &cookie1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 303, "the OLD cookie no longer passes the guard");
+
+        let r = c
+            .get(format!("{base}/api/ui/state"))
+            .header(reqwest::header::COOKIE, &cookie2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "the OTHER session is untouched");
+
+        // logging in again works and mints a THIRD live session
+        let cookie3 = session(&base, &c).await;
+        assert_ne!(cookie3, cookie1);
+        assert_ne!(cookie3, cookie2);
+        let r = c
+            .get(format!("{base}/api/ui/state"))
+            .header(reqwest::header::COOKIE, &cookie3)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "re-login after logout works");
+
+        // a stale sid is never resurrected: the revoked cookie value is
+        // refused even after new logins (ids are random, the book only
+        // ever loses entries)
+        let r = c
+            .get(format!("{base}/ui/"))
+            .header(reqwest::header::COOKIE, &cookie1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 303, "still dead");
+    }
+
+    /// unit: the url credential mask. userinfo → `***@`, everything
+    /// else (path, query, port, a later `@`) untouched; urls without
+    /// credentials round-trip unchanged.
+    #[test]
+    fn mask_url_hides_userinfo_only() {
+        assert_eq!(
+            mask_url("https://user:pass@push.example.tld"),
+            "https://***@push.example.tld"
+        );
+        assert_eq!(mask_url("http://u@127.0.0.1:8080/x?a=b@c"), "http://***@127.0.0.1:8080/x?a=b@c");
+        assert_eq!(mask_url("https://push.example.tld/topic"), "https://push.example.tld/topic");
+        assert_eq!(mask_url("http://host/path"), "http://host/path");
+        assert_eq!(mask_url("not a url with @ sign"), "not a url with @ sign");
+        assert_eq!(mask_url("https://user:pass@h"), "https://***@h");
+        // RFC authority rule: LAST '@' splits userinfo from host, so a
+        // password containing '@' is masked whole and "a@b" is the
+        // userinfo of host "h" (what a browser would do)
+        assert_eq!(mask_url("http://a@b@h/"), "http://***@h/");
+        // ... and "a@b:h" is userinfo "a", host "b", port "h" — the
+        // mask replaces exactly the userinfo, the port stays
+        assert_eq!(mask_url("http://a@b:h/"), "http://***@b:h/");
+    }
+
+    /// integration: url credentials never reach the browser — not via
+    /// /api/ui/state (checks + channel), not via the CRUD replies
+    /// (PUT /api/ui/checks echo, channel proxy re-serialization) —
+    /// while the spec on disk AND in the engine keeps the FULL url.
+    /// The engine part is proven for real: the PUT restarts it with a
+    /// credentialed loopback url and the target answers 200 ONLY to the
+    /// right Basic auth, so an `ok` probe means the credentials were
+    /// sent — and the dashboard STILL shows the masked form.
+    #[tokio::test]
+    async fn url_passwords_are_masked_in_state_and_crud_replies() {
+        let _engine = engine_slot().await; // the PUT restarts the global engine
+        let dir = tmp("urlmask");
+
+        // accepts exactly one credential pair: Basic base64("other:secret2")
+        async fn guarded(headers: HeaderMap) -> StatusCode {
+            match headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+                Some("Basic b3RoZXI6c2VjcmV0Mg==") => StatusCode::OK,
+                _ => StatusCode::UNAUTHORIZED,
+            }
+        }
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tport = target.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(target, axum::Router::new().route("/ok", get(guarded))).await.unwrap();
+        });
+
+        let n = Arc::new(NodeState::with_persist(
+            NetworkConfig::bootstrap("test-secret".into(), "n1".into()),
+            dir.join("network.toml"),
+        ));
+        *n.parent.write().unwrap() = Some(1); // self_id is 1 -> the parent
+        n.cfg.write().unwrap().checks.push(HttpCheckSpec {
+            name: "with-creds".into(),
+            url: "https://user:hunter2@example.tld/health".into(),
+            expect: Some(200),
+            interval: Some(60),
+            timeout: Some(3),
+        });
+        let mesh_base = spawn(mesh_router(n.clone())).await;
+        let mesh_addr = mesh_base.trim_start_matches("http://").to_string();
+        let base = spawn(router_with_wire(n.clone(), mesh_addr)).await;
+        let c = client();
+        let cookie = session(&base, &c).await;
+
+        // /api/ui/state: the configured check's url comes back masked
+        let body = c
+            .get(format!("{base}/api/ui/state"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!body.contains("hunter2"), "check url password: {body}");
+        assert!(!body.contains("user:"), "userinfo: {body}");
+        assert!(body.contains("***@example.tld"), "masked but recognizable: {body}");
+        // the config (what the engine reads) keeps the full url
+        assert!(
+            n.cfg.read().unwrap().checks.iter().any(|c| c.url.contains("hunter2")),
+            "display-only mask, the engine still probes the real url"
+        );
+
+        // PUT with a credentialed loopback url: the reply echoes masked,
+        // the file on disk keeps the full url
+        let r = c
+            .put(format!("{base}/api/ui/checks"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&json!({
+                "name": "with-creds",
+                "url": format!("http://other:secret2@127.0.0.1:{tport}/ok"),
+                "expect": 200,
+                "interval": 1,
+                "timeout": 2,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = r.text().await.unwrap();
+        assert!(!body.contains("secret2"), "{body}");
+        assert!(body.contains("***@127.0.0.1"), "{body}");
+        let disk = std::fs::read_to_string(dir.join("network.toml")).unwrap();
+        assert!(disk.contains("other:secret2@"), "the spec on disk keeps the full url: {disk}");
+
+        // the restarted engine sends the real credentials (target says
+        // 200 only to them) — an ok probe for the check proves it
+        let mut proved = false;
+        for _ in 0..100 {
+            let st: serde_json::Value = c
+                .get(format!("{base}/api/ui/state"))
+                .header(reqwest::header::COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let ok = st["probes"]
+                .as_array()
+                .map(|p| {
+                    p.iter().any(|x| x["check_id"] == "with-creds" && x["outcome"]["status"] == "ok")
+                })
+                .unwrap_or(false);
+            if ok {
+                proved = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        assert!(proved, "the engine probes the real (credentialed) url");
+        let body = c
+            .get(format!("{base}/api/ui/state"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!body.contains("secret2"), "masked in state after the probe: {body}");
+
+        // channel proxy: the wire reply's url is re-serialized masked
+        let r = c
+            .post(format!("{base}/api/ui/channel"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&json!({
+                "kind": "ntfy",
+                "url": "https://tok:s3cr3t@push.example.tld",
+                "topic": "super-secret-topic",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = r.text().await.unwrap();
+        assert!(!body.contains("s3cr3t"), "channel url password: {body}");
+        assert!(body.contains("***@push.example.tld"), "{body}");
+        assert!(!body.contains("super-secret-topic"), "topic stays masked too");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The proxy's connect-failure path: a clear 502 whose text names
+    /// the unreachable mesh API (the dashboard appends its hint on
+    /// exactly this marker).
+    #[tokio::test]
+    async fn proxy_unreachable_answers_502_with_hint_text() {
+        // port 1 on loopback: nothing listens there
+        let base = spawn(router_with_wire(node(), "127.0.0.1:1".into())).await;
+        let c = client();
+        let cookie = session(&base, &c).await;
+
+        let r = c
+            .post(format!("{base}/api/ui/channel"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&json!({"kind": "ntfy", "url": "https://x.tld", "topic": "t"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 502);
+        let body = r.text().await.unwrap();
+        assert!(body.contains("mesh API unreachable"), "the UI hint keys on this: {body}");
+        assert!(body.contains("127.0.0.1:1"), "names the address it tried");
+    }
+
+    /// M6-d criterion: EVERY reply of this router is uncacheable —
+    /// happy JSON, plain-text errors (400 validation, 502 proxy) and
+    /// the guard's redirects alike (the layer stamps the lot).
+    #[tokio::test]
+    async fn no_store_on_every_reply_including_errors() {
+        let base = spawn(router_with_wire(node(), "127.0.0.1:1".into())).await;
+        let c = client();
+        let cookie = session(&base, &c).await;
+
+        // guard redirect
+        let r = c.get(format!("{base}/api/ui/state")).send().await.unwrap();
+        assert_eq!(r.status(), 303);
+        assert_eq!(r.headers().get(reqwest::header::CACHE_CONTROL).unwrap(), "no-store");
+
+        // 400 validation error (plain text, not api_json)
+        let r = c
+            .put(format!("{base}/api/ui/checks"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&json!({"name": "", "url": "nope"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+        assert_eq!(r.headers().get(reqwest::header::CACHE_CONTROL).unwrap(), "no-store");
+
+        // 502 proxy error (plain text)
+        let r = c
+            .delete(format!("{base}/api/ui/channel"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 502);
+        assert_eq!(r.headers().get(reqwest::header::CACHE_CONTROL).unwrap(), "no-store");
+
+        // 404 unknown check (plain text)
+        let r = c
+            .delete(format!("{base}/api/ui/checks?name=nope"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+        assert_eq!(r.headers().get(reqwest::header::CACHE_CONTROL).unwrap(), "no-store");
+
+        // static assets (login page + app.js under session)
+        for path in ["/ui/login", "/ui/app.js", "/ui/style.css", "/ui/"] {
+            let r = c.get(format!("{base}{path}")).header(reqwest::header::COOKIE, &cookie).send().await.unwrap();
+            assert_eq!(r.status(), 200, "{path}");
+            assert_eq!(r.headers().get(reqwest::header::CACHE_CONTROL).unwrap(), "no-store", "{path}");
+        }
+
+        // the logout redirect — LAST, it revokes this very session
+        let r = c
+            .post(format!("{base}/ui/logout"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 303);
+        assert_eq!(r.headers().get(reqwest::header::CACHE_CONTROL).unwrap(), "no-store", "logout redirect");
+    }
+
+    /// `#rgb`/`#rrggbb` literals in a css slice — ids like `#tabs`
+    /// are not colors (not hex digits), `#channel-del` neither (one
+    /// hex char followed by 'h').
+    fn hex_colors(css: &str) -> Vec<String> {
+        let b = css.as_bytes();
+        let mut found = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'#' {
+                let mut j = i + 1;
+                while j < b.len() && b[j].is_ascii_hexdigit() {
+                    j += 1;
+                }
+                if j - (i + 1) >= 3 {
+                    found.push(css[i..j].to_string());
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        found
+    }
+
+    /// The dashboard assets must carry the stage-d behaviour: poll
+    /// pause/backoff, the logout button, status filters and the 502
+    /// hint — marker strings in the served files themselves.
+    #[tokio::test]
+    async fn dashboard_assets_carry_stage_d_controls() {
+        let base = spawn(router(node())).await;
+        let c = client();
+        let cookie = session(&base, &c).await;
+
+        let js = c
+            .get(format!("{base}/ui/app.js"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(js.contains("visibilitychange"), "poll pauses on hidden tabs");
+        assert!(js.contains("document.hidden"), "hidden check");
+        assert!(js.contains("setTimeout(poll"), "the poll loop is a self-rescheduling chain");
+        assert!(!js.contains("setInterval"), "no fixed-interval polling (backoff needs the chain)");
+        assert!(js.contains("pollDelayMs * 2"), "failures double the delay");
+        assert!(js.contains("POLL_MAX_MS"), "the backoff is capped");
+        assert!(js.contains("pollInFlight"), "overlapping polls are refused");
+        assert!(js.contains("mesh API unreachable"), "502 hint keyed on the server text");
+        assert!(js.contains("net.listen_port"), "the hint names the likely cause");
+        assert!(js.contains("/ui/login"), "a redirected poll goes to the login page");
+
+        let html = c
+            .get(format!("{base}/ui/"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains("id=\"logout\""), "logout button in the header");
+        assert!(html.contains("action=\"/ui/logout\""), "logout posts to the logout route (works without js)");
+        assert!(html.contains("data-nodes-filter=\"alive\""), "nodes status filter");
+        assert!(html.contains("data-nodes-filter=\"quiet\""), "nodes quiet filter");
+        assert!(html.contains("data-checks-filter=\"fail\""), "checks status filter");
+        assert!(html.contains("data-checks-filter=\"ok\""), "checks ok filter");
+        assert!(html.contains("data-events-filter=\"down\""), "events status filter");
+        assert!(html.contains("data-events-filter=\"recovered\""), "events recovered filter");
+        let scrolls = html.matches("class=\"scroll\"").count();
+        assert!(scrolls >= 4, "every table sits in a scroll wrapper ({scrolls})");
+        assert!(!html.contains("<script>"), "no inline scripts (CSP)");
+
+        let css = c
+            .get(format!("{base}/ui/style.css"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(css.contains("max-width: 900px"), "one-column layout under 900px");
+        assert!(css.contains("prefers-color-scheme"), "both color themes");
+        assert!(css.contains("--bg:"), "colors live on custom properties (dark set)");
+        assert!(css.contains("--panel:"), "panel color is a variable too (the light login input bug)");
+        assert!(css.contains(".scroll"), "scroll wrappers styled");
+        // below the two theme blocks every rule reads var(...) only — a
+        // hard-coded color there would ignore the scheme (the stage-b bug)
+        let light_end = css.find("--danger-fg: #b3324b;").expect("light theme block present");
+        let rules = &css[light_end + "--danger-fg: #b3324b;".len()..];
+        assert!(hex_colors(rules).is_empty(), "hard-coded colors outside the theme blocks: {:?}", hex_colors(rules));
     }
 
     // ---------- regression: the merged mesh router ----------

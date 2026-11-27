@@ -12,6 +12,9 @@
   <h1>echoeye</h1>
   <span id="node" class="muted"></span>
   <span id="updated" class="muted"></span>
+  <form id="logout" method="post" action="/ui/logout">
+    <button type="submit">выйти</button>
+  </form>
 </header>
 <nav id="tabs">
   <button type="button" id="tab-nodes" data-tab="nodes">Ноды</button>
@@ -21,19 +24,30 @@
 <main>
   <section id="sec-nodes">
     <h2>Ноды</h2>
-    <table class="grid">
-      <thead>
-        <tr><th>Нода</th><th>Адрес</th><th>Видели</th><th>Живость</th></tr>
-      </thead>
-      <tbody id="nodes-body"></tbody>
-    </table>
+    <div class="filters" id="nodes-filters">
+      <span class="muted">показать:</span>
+      <button type="button" data-nodes-filter="all" class="active">все</button>
+      <button type="button" data-nodes-filter="alive">живые</button>
+      <button type="button" data-nodes-filter="quiet">тихие</button>
+    </div>
+    <div class="scroll">
+      <table class="grid">
+        <thead>
+          <tr><th>Нода</th><th>Адрес</th><th>Видели</th><th>Живость</th></tr>
+        </thead>
+        <tbody id="nodes-body"></tbody>
+      </table>
+    </div>
+    <span id="nodes-count" class="muted count"></span>
     <h2>Связи</h2>
-    <table class="grid">
-      <thead>
-        <tr><th>Из</th><th>В</th><th>Задержка</th></tr>
-      </thead>
-      <tbody id="edges-body"></tbody>
-    </table>
+    <div class="scroll">
+      <table class="grid">
+        <thead>
+          <tr><th>Из</th><th>В</th><th>Задержка</th></tr>
+        </thead>
+        <tbody id="edges-body"></tbody>
+      </table>
+    </div>
     <p id="channel" class="muted"></p>
     <h2>Канал оповещений</h2>
     <p class="muted">меш-канал (ntfy), применяется на parent-ноде; topic в показе маскирован — замена канала вводит topic целиком</p>
@@ -49,7 +63,21 @@
   </section>
   <section id="sec-checks">
     <h2>Чеки</h2>
-    <p class="muted">последний результат каждого чека на каждой ноде (меш-репликация probe-таблицы)</p>
+    <p class="muted">последний результат каждого чека на каждой ноде (меш-репликация probe-таблицы); чеки с ошибками сверху</p>
+    <div class="filters" id="checks-filters">
+      <span class="muted">показать:</span>
+      <button type="button" data-checks-filter="all" class="active">все</button>
+      <button type="button" data-checks-filter="fail">с ошибками</button>
+      <button type="button" data-checks-filter="ok">без ошибок</button>
+    </div>
+    <div class="scroll">
+      <table class="grid" id="checks-table">
+        <thead id="checks-head"></thead>
+        <tbody id="checks-body"></tbody>
+      </table>
+    </div>
+    <span id="checks-count" class="muted count"></span>
+    <h2>Чеки этой ноды</h2>
     <div id="check-list"></div>
     <form id="check-add" class="row">
       <input name="name" placeholder="имя чека" required>
@@ -59,22 +87,27 @@
       <input name="timeout" type="number" min="1" max="3" placeholder="таймаут 3с">
       <button type="submit">Добавить / обновить чек</button>
     </form>
-    <p class="muted">чеки применяются на этой ноде: правится локальный network.toml и перезапускается чек-движок (без меш-репликации)</p>
+    <p class="muted">чеки применяются на этой ноде: правится локальный network.toml и перезапускается чек-движок (без меш-репликации); url с паролем показывается маской user:pass@ → ***@</p>
     <span id="check-msg" class="muted"></span>
-    <table class="grid" id="checks-table">
-      <thead id="checks-head"></thead>
-      <tbody id="checks-body"></tbody>
-    </table>
   </section>
   <section id="sec-events">
     <h2>События</h2>
     <p class="muted">подтверждённые переходы, наблюдаемые этой нодой (logs/events.jsonl)</p>
-    <table class="grid">
-      <thead>
-        <tr><th>Время</th><th>Цель</th><th>Событие</th><th>Детали</th></tr>
-      </thead>
-      <tbody id="events-body"></tbody>
-    </table>
+    <div class="filters" id="events-filters">
+      <span class="muted">показать:</span>
+      <button type="button" data-events-filter="all" class="active">все</button>
+      <button type="button" data-events-filter="down">down</button>
+      <button type="button" data-events-filter="recovered">recovered</button>
+    </div>
+    <div class="scroll">
+      <table class="grid">
+        <thead>
+          <tr><th>Время</th><th>Цель</th><th>Событие</th><th>Детали</th></tr>
+        </thead>
+        <tbody id="events-body"></tbody>
+      </table>
+    </div>
+    <span id="events-count" class="muted count"></span>
   </section>
 </main>
 <footer class="muted">echoeye web ui &middot; M6</footer>
