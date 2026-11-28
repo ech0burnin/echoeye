@@ -13,8 +13,10 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncWriteExt;
 
 /// Current manifest schema version (the `format` field). An unknown value
 /// rejects the manifest (`blocked: unknown format <n>`).
@@ -356,6 +358,168 @@ pub fn load_release_cache(dir: &Path, pubkey: Option<&VerifyingKey>) -> Option<R
             None
         }
     }
+}
+
+// ---------- stage 4: release storage, target triple, download receiver ----------
+
+/// Sub-directory of the node dir (the parent of `persist_path`, next to
+/// `network.toml`, `channel.json` and `release.json`) holding the binaries:
+/// `<dir>/releases/<version>/<file>`.
+pub const RELEASES_DIRNAME: &str = "releases";
+
+/// Binary file name when the local manifest does not name one.
+pub const RELEASE_BIN_DEFAULT: &str = "echoeye";
+
+/// Suffix of an in-progress download; a finished file carries no suffix.
+pub const RELEASE_PART_SUFFIX: &str = ".part";
+
+/// The rustc target triple of THIS binary, `<arch>-unknown-<os>-<env>` —
+/// the form [`PlatformArtifact::target`] is written in. Built from the same
+/// cfg set the compiler used, so it matches a manifest entry by equality.
+pub fn current_target() -> String {
+    let arch = if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        std::env::consts::ARCH
+    };
+    let os = if cfg!(target_os = "linux") { "linux" } else { std::env::consts::OS };
+    let triple = format!("{arch}-unknown-{os}");
+    if cfg!(target_env = "gnu") {
+        format!("{triple}-gnu")
+    } else if cfg!(target_env = "musl") {
+        format!("{triple}-musl")
+    } else {
+        triple
+    }
+}
+
+impl ReleaseManifest {
+    /// The artifact built for THIS binary's target ([`current_target`]);
+    /// `Err` when the manifest does not ship one for our platform.
+    pub fn platform_artifact(&self) -> Result<&PlatformArtifact> {
+        let target = current_target();
+        self.artifacts
+            .iter()
+            .find(|a| a.target == target)
+            .ok_or_else(|| anyhow!("no artifact for {target}"))
+    }
+}
+
+/// `<dir>/releases/<version>`. `version` is validated as STRICT semver
+/// first — its grammar admits only `[0-9A-Za-z.+-]`, no path separator —
+/// so the result can never leave `dir`. Both sides rely on this: the
+/// serving handler (400 on `Err`) and the saving client (download refused).
+pub fn release_version_dir(dir: &Path, version: &str) -> Result<PathBuf> {
+    semver::Version::parse(version).context("bad release version")?;
+    Ok(dir.join(RELEASES_DIRNAME).join(version))
+}
+
+/// File name of the `version` binary: `artifacts[0].file` of the local
+/// manifest when that manifest IS this release (v1 = one artifact per
+/// manifest), else [`RELEASE_BIN_DEFAULT`].
+pub fn release_file_name(local: Option<&ReleaseManifest>, version: &str) -> String {
+    match local {
+        Some(m) if m.version == version && !m.artifacts.is_empty() => m.artifacts[0].file.clone(),
+        _ => RELEASE_BIN_DEFAULT.to_string(),
+    }
+}
+
+/// Receives one download into `<file>.part`: every chunk is written AND
+/// hashed, the total is capped at the manifest's `size` (one extra byte =
+/// error, nothing written), and `finish` checks the exact size and the
+/// SHA-256. The file survives ONLY on success — `Drop` removes it on every
+/// error path and on a dropped future (task cancellation), so callers never
+/// clean up by hand.
+pub struct PartWriter {
+    file: tokio::fs::File,
+    hash: Sha256,
+    written: u64,
+    expected_size: u64,
+    expected_sha256: String,
+    path: PathBuf,
+    keep: bool,
+}
+
+impl PartWriter {
+    /// Create (or truncate) `part`, creating parent directories as needed.
+    /// `expected_sha256` is stored lower-cased.
+    pub async fn create(part: &Path, expected_size: u64, expected_sha256: &str) -> Result<Self> {
+        if let Some(parent) = part.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .with_context(|| format!("create {}", parent.display()))?;
+        }
+        let file = tokio::fs::File::create(part)
+            .await
+            .with_context(|| format!("create {}", part.display()))?;
+        Ok(Self {
+            file,
+            hash: Sha256::new(),
+            written: 0,
+            expected_size,
+            expected_sha256: expected_sha256.to_ascii_lowercase(),
+            path: part.to_path_buf(),
+            keep: false,
+        })
+    }
+
+    /// Write one chunk. A chunk that would push the total past
+    /// `expected_size` is an error and is NOT written (the stream is cut).
+    pub async fn push(&mut self, chunk: &[u8]) -> Result<()> {
+        let new_written = self.written + chunk.len() as u64;
+        if new_written > self.expected_size {
+            bail!("release stream exceeds manifest size {}", self.expected_size);
+        }
+        self.file.write_all(chunk).await.context("write release part")?;
+        self.hash.update(chunk);
+        self.written = new_written;
+        Ok(())
+    }
+
+    /// Exact size + SHA-256 against the (already signature-verified)
+    /// manifest; on success the file is flushed, fsync'd and kept for the
+    /// caller to rename into place.
+    pub async fn finish(mut self) -> Result<()> {
+        if self.written != self.expected_size {
+            bail!("short body: got {} of {} bytes", self.written, self.expected_size);
+        }
+        self.file.flush().await.context("flush release part")?;
+        let got = hex::encode(self.hash.clone().finalize());
+        if got != self.expected_sha256 {
+            bail!("sha256 mismatch: expected {}, got {}", self.expected_sha256, got);
+        }
+        self.file.sync_all().await.context("sync release part")?;
+        self.keep = true;
+        Ok(())
+    }
+}
+
+impl Drop for PartWriter {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The filesystem holding `dir` must have at least `need` bytes free
+/// (the updater asks for 2 × artifact size: the new file + the previous
+/// one). `dir` must exist.
+pub fn ensure_free_space(dir: &Path, need: u64) -> Result<()> {
+    let st = nix::sys::statvfs::statvfs(dir)
+        .with_context(|| format!("statvfs {}", dir.display()))?;
+    let free = st.blocks_available().saturating_mul(st.fragment_size());
+    if free < need {
+        bail!(
+            "not enough free space on {}: have {} bytes, need {}",
+            dir.display(),
+            free,
+            need
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -807,5 +971,142 @@ mod tests {
     #[test]
     fn release_baked_pubkey_or_none_mirrors_env() {
         assert_eq!(baked_pubkey_or_none().is_some(), RELEASE_PUBKEY_HEX.is_some());
+    }
+
+    // ---------- stage 4: storage paths, target, PartWriter, free space ----------
+
+    #[test]
+    fn platform_artifact_matches_this_target_only() {
+        let mut m = sample_manifest();
+        m.artifacts = vec![PlatformArtifact {
+            target: current_target(),
+            file: "echoeye".into(),
+            size: 10,
+            sha256: "ab".repeat(32),
+            min_runner: "0.3.0".into(),
+        }];
+        assert_eq!(m.platform_artifact().unwrap().target, current_target());
+
+        // The other platform only -> Err naming our target.
+        m.artifacts[0].target = "sparc-unknown-linux-gnu".into();
+        let err = m.platform_artifact().unwrap_err().to_string();
+        assert!(err.contains("no artifact for"), "{err}");
+        assert!(err.contains(&current_target()), "{err}");
+
+        // The triple has the documented shape on this build.
+        let t = current_target();
+        assert!(t.starts_with(std::env::consts::ARCH), "{t}");
+        assert!(t.contains("-unknown-"), "{t}");
+        if cfg!(target_os = "linux") {
+            let prefix = format!("{}-unknown-linux-", std::env::consts::ARCH);
+            assert!(t.starts_with(&prefix), "{t}");
+        }
+    }
+
+    #[test]
+    fn release_version_dir_accepts_only_strict_semver() {
+        let dir = Path::new("/nonexistent-node-dir");
+        assert_eq!(
+            release_version_dir(dir, "0.3.0").unwrap(),
+            dir.join("releases").join("0.3.0")
+        );
+        // Prerelease / build are still strict semver (no separators).
+        release_version_dir(dir, "0.3.0-beta.1+build.5").unwrap();
+        for bad in ["../x", "a/b", "v0.3.0", "", "..", "0.3.0/../..", "0..3", "0.3.0 "] {
+            let err = release_version_dir(dir, bad).unwrap_err().to_string();
+            assert!(err.contains("bad release version"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn release_file_name_prefers_local_manifest_of_that_version() {
+        let m = sample_manifest();
+        assert_eq!(release_file_name(Some(&m), "0.3.0"), "echoeye");
+        // Another version, no manifest, or an empty artifact list -> default.
+        assert_eq!(release_file_name(Some(&m), "0.4.0"), RELEASE_BIN_DEFAULT);
+        assert_eq!(release_file_name(None, "0.3.0"), RELEASE_BIN_DEFAULT);
+        let mut empty = sample_manifest();
+        empty.artifacts.clear();
+        assert_eq!(release_file_name(Some(&empty), "0.3.0"), RELEASE_BIN_DEFAULT);
+        let mut named = sample_manifest();
+        named.artifacts[0].file = "echoeye-custom".into();
+        assert_eq!(release_file_name(Some(&named), "0.3.0"), "echoeye-custom");
+    }
+
+    #[tokio::test]
+    async fn part_writer_enforces_size_and_hash_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("em-release-part-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Parent directories do not exist yet: create() makes them.
+        let part = dir.join("releases").join("0.3.0").join("echoeye.part");
+        let body: Vec<u8> = (0..100_000u32).map(|i| (i % 256) as u8).collect();
+        let good = hex::encode(Sha256::digest(&body));
+        let size = body.len() as u64;
+
+        // (a) exact size + right hash -> finish Ok, file on disk with the bytes
+        let mut w = PartWriter::create(&part, size, &good).await.unwrap();
+        for chunk in body.chunks(7_777) {
+            w.push(chunk).await.unwrap();
+        }
+        w.finish().await.unwrap();
+        assert_eq!(std::fs::read(&part).unwrap(), body);
+        std::fs::remove_file(&part).unwrap();
+
+        // (b) one byte too many -> Err "exceeds", .part removed on drop
+        let err = {
+            let mut w = PartWriter::create(&part, size, &good).await.unwrap();
+            w.push(&body).await.unwrap();
+            w.push(b"x").await.unwrap_err().to_string()
+        };
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(!part.exists(), ".part removed on overflow");
+
+        // (c) fewer bytes than promised -> Err "short body", .part removed
+        let err = {
+            let mut w = PartWriter::create(&part, size, &good).await.unwrap();
+            w.push(&body[..body.len() - 1]).await.unwrap();
+            w.finish().await.unwrap_err().to_string()
+        };
+        assert!(err.contains("short body"), "{err}");
+        assert!(!part.exists(), ".part removed on short body");
+
+        // (d) size right, hash wrong -> Err "sha256 mismatch", .part removed
+        let err = {
+            let mut w = PartWriter::create(&part, size, &"00".repeat(32)).await.unwrap();
+            w.push(&body).await.unwrap();
+            w.finish().await.unwrap_err().to_string()
+        };
+        assert!(err.contains("sha256 mismatch"), "{err}");
+        assert!(!part.exists(), ".part removed on hash mismatch");
+
+        // (e) created, nothing written, dropped without finish -> removed
+        {
+            let _w = PartWriter::create(&part, size, &good).await.unwrap();
+            assert!(part.is_file());
+        }
+        assert!(!part.exists(), ".part removed by Drop");
+
+        // Upper-case expected hash is accepted (stored lower-cased).
+        let mut w = PartWriter::create(&part, size, &good.to_uppercase()).await.unwrap();
+        w.push(&body).await.unwrap();
+        w.finish().await.unwrap();
+        assert!(part.is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_free_space_refuses_only_what_the_disk_lacks() {
+        let dir = std::env::temp_dir().join(format!("em-release-space-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        ensure_free_space(&dir, 0).unwrap();
+        ensure_free_space(&dir, 1).unwrap();
+        let err = ensure_free_space(&dir, u64::MAX / 4).unwrap_err().to_string();
+        assert!(err.contains("not enough free space"), "{err}");
+        assert!(err.contains("have ") && err.contains("need "), "{err}");
+        // Missing dir: Err (statvfs), never a panic.
+        assert!(ensure_free_space(&dir.join("nope"), 1).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

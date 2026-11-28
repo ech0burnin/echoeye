@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -1026,6 +1027,10 @@ fn strip_scheme(addr: &str) -> &str {
 
 pub struct NodeClient {
     pub http: reqwest::Client,
+    /// Stage 4: a SEPARATE client for release downloads. The shared `http`
+    /// has a 5 s total timeout — fine for gossip, far too short for a 7 MB
+    /// binary over an ssh tunnel. Same builder, 600 s timeout (DECISIONS §7).
+    pub http_slow: reqwest::Client,
     pub network_secret: Arc<str>,
     pub self_id: u32,
 }
@@ -1035,6 +1040,10 @@ impl NodeClient {
         Self {
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .expect("reqwest client"),
+            http_slow: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(600))
                 .build()
                 .expect("reqwest client"),
             network_secret,
@@ -1120,6 +1129,303 @@ impl NodeClient {
         }
         Ok(resp.json().await?)
     }
+
+    /// Stage 4: download one artifact from ONE source. `endpoint` is
+    /// `host:port` — a direct address or a local tunnel port (see
+    /// `tunnel_endpoint`); `dir` is the node's persist dir (the parent of
+    /// network.toml). The file lands in `<dir>/releases/<version>/<file>`
+    /// via `<file>.part` + rename, mode 0755. Size and sha256 come from the
+    /// manifest that was already signature-verified on merge (stage 3) —
+    /// the signature is NOT re-checked here, only the bytes are.
+    pub async fn fetch_release_bin(
+        &self,
+        endpoint: &str,
+        version: &str,
+        artifact: &crate::release::PlatformArtifact,
+        dir: &Path,
+    ) -> Result<PathBuf, FetchFail> {
+        let url = format!("http://{}/api/release/bin?version={version}", strip_scheme(endpoint));
+        // Strict semver before the version becomes a path component — and
+        // before any request is spent on it.
+        let version_dir = crate::release::release_version_dir(dir, version)
+            .map_err(|e| FetchFail::Local(e.to_string()))?;
+        // 2 x size: the new file plus room for the previous one.
+        crate::release::ensure_free_space(dir, artifact.size.saturating_mul(2))
+            .map_err(|e| FetchFail::Local(e.to_string()))?;
+        let mut resp = self
+            .http_slow
+            .get(&url)
+            .headers(self.auth_headers())
+            .send()
+            .await
+            .map_err(|e| FetchFail::Transport(format!("{url}: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(FetchFail::BadSource(format!("HTTP {status}")));
+        }
+        tokio::fs::create_dir_all(&version_dir)
+            .await
+            .map_err(|e| FetchFail::Local(format!("create {}: {e}", version_dir.display())))?;
+        let final_path = version_dir.join(&artifact.file);
+        let part_path =
+            version_dir.join(format!("{}{}", artifact.file, crate::release::RELEASE_PART_SUFFIX));
+        // From here on `pw` owns the .part: any error below drops it and
+        // PartWriter::drop removes the file — no manual cleanup needed.
+        let mut pw =
+            crate::release::PartWriter::create(&part_path, artifact.size, &artifact.sha256)
+                .await
+                .map_err(|e| FetchFail::Local(e.to_string()))?;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| FetchFail::Transport(format!("read {url}: {e}")))?
+        {
+            pw.push(&chunk).await.map_err(|e| FetchFail::BadSource(e.to_string()))?;
+        }
+        pw.finish().await.map_err(|e| FetchFail::BadSource(e.to_string()))?;
+        if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(FetchFail::Local(format!(
+                "rename {} -> {}: {e}",
+                part_path.display(),
+                final_path.display()
+            )));
+        }
+        let perms = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        tokio::fs::set_permissions(&final_path, perms)
+            .await
+            .map_err(|e| FetchFail::Local(format!("chmod {}: {e}", final_path.display())))?;
+        Ok(final_path)
+    }
+
+    /// Stage 4: download `version` from the first source that works — at
+    /// most [`RELEASE_MAX_SOURCES_PER_ROUND`] sources per call, in the order
+    /// given (see [`order_release_sources`]). Dialled exactly like
+    /// `gossip_round`: direct HTTP on `address`, otherwise through the ssh
+    /// tunnel (`tunnel_endpoint`). `BadSource` and `Transport` move on to
+    /// the next source with a warn; `Local` (our own disk) returns at once.
+    /// Every failure is collected into the final `Transport` error.
+    pub async fn fetch_release(
+        &self,
+        state: &NodeState,
+        sources: Vec<ReleaseSource>,
+        version: &str,
+        artifact: &crate::release::PlatformArtifact,
+        dir: &Path,
+    ) -> Result<PathBuf, FetchFail> {
+        // Copied out under a short lock, like gossip_round: no cfg lock is
+        // held across the awaits below.
+        let listen_port = state.cfg.read().unwrap().net.listen_port;
+        let mut errors: Vec<String> = Vec::new();
+        let mut tried = 0usize;
+        let sources = sources.into_iter().take(RELEASE_MAX_SOURCES_PER_ROUND);
+        for src in sources {
+            tried += 1;
+            let peer = src.id;
+            // 1) direct HTTP when an address is known (always preferred)
+            // 2) SSH fallback: no address -> local forwarded port
+            let (endpoint, via_tunnel) = match src.address.as_deref() {
+                Some(addr) => (addr.to_string(), false),
+                None => match src.ssh.as_ref() {
+                    Some(ssh) => match tunnel_endpoint(state, peer, ssh, listen_port).await {
+                        Ok(ep) => (ep.to_string(), true),
+                        Err(e) => {
+                            tracing::warn!(peer, error = %e, "release source: ssh tunnel unavailable");
+                            errors.push(format!("#{peer}: tunnel: {e}"));
+                            continue;
+                        }
+                    },
+                    None => {
+                        errors.push(format!("#{peer}: no address and no ssh dial"));
+                        continue;
+                    }
+                },
+            };
+            match self.fetch_release_bin(&endpoint, version, artifact, dir).await {
+                Ok(path) => return Ok(path),
+                Err(FetchFail::Local(e)) => return Err(FetchFail::Local(e)),
+                Err(e) => {
+                    tracing::warn!(
+                        peer,
+                        via_tunnel,
+                        error = %e,
+                        "release download failed, trying next source"
+                    );
+                    errors.push(format!("#{peer}: {e}"));
+                    // tunnel or peer daemon unhealthy — force a rebuild
+                    // next round, as gossip_round does.
+                    if via_tunnel {
+                        let mut guard = state.tunnels.lock().await;
+                        if let Some(tm) = guard.as_mut() {
+                            tm.note_dead(peer);
+                        }
+                    }
+                }
+            }
+        }
+        Err(FetchFail::Transport(format!(
+            "all {tried} sources failed: {}",
+            errors.join("; ")
+        )))
+    }
+}
+
+// ---------- stage 4: release pull (GET /api/release/bin + client) ----------
+
+/// Sources tried per `fetch_release` call (DECISIONS §7: ≤ 3 per cycle, the
+/// rest wait for the next tick).
+pub const RELEASE_MAX_SOURCES_PER_ROUND: usize = 3;
+
+/// Why a release download failed. Drives the updater's choice (stage 7):
+/// `BadSource` / `Transport` → next source; `Local` → stop at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchFail {
+    /// The source answered but is not to be trusted with this release:
+    /// 404, wrong size, wrong sha256.
+    BadSource(String),
+    /// Could not reach the source or the read broke off; also "every source
+    /// of this round failed".
+    Transport(String),
+    /// Our own disk: no free space, write/rename/permission error.
+    Local(String),
+}
+
+impl std::fmt::Display for FetchFail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FetchFail::BadSource(s) => write!(f, "bad release source: {s}"),
+            FetchFail::Transport(s) => write!(f, "release transport: {s}"),
+            FetchFail::Local(s) => write!(f, "local release error: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for FetchFail {}
+
+/// One candidate source of a release binary. Built by the updater (stage 7)
+/// from the peers whose `relstat.have` lists the version — this stage takes
+/// the list as given and only orders it ([`order_release_sources`]).
+#[derive(Debug, Clone)]
+pub struct ReleaseSource {
+    pub id: u32,
+    /// Direct HTTP address (`host:port`), if known.
+    pub address: Option<String>,
+    /// SSH dial spec for the tunnel fallback.
+    pub ssh: Option<crate::config::SshDial>,
+    /// Unix ms of the last liveness evidence for this peer.
+    pub seen_at_ms: Option<u64>,
+    /// Whether this peer is our current parent (`state.parent`).
+    pub is_parent: bool,
+}
+
+/// Order sources as DECISIONS §7 says: parent first, then peers with a
+/// direct address, then ssh-only; inside a group the freshest evidence
+/// first (`None` = never seen, goes last). `sort_by` is stable — equals keep
+/// their incoming order.
+pub fn order_release_sources(mut srcs: Vec<ReleaseSource>) -> Vec<ReleaseSource> {
+    srcs.sort_by(|a, b| {
+        b.is_parent
+            .cmp(&a.is_parent)
+            .then_with(|| b.address.is_some().cmp(&a.address.is_some()))
+            .then_with(|| b.seen_at_ms.cmp(&a.seen_at_ms))
+    });
+    srcs
+}
+
+#[derive(Deserialize)]
+pub struct ReleaseBinQuery {
+    pub version: String,
+}
+
+/// `GET /api/release/bin?version=<v>` (stage 4): stream
+/// `<dir>/releases/<v>/<file>` to the peer that asked. "I have it" = the
+/// file is on disk, nothing else is checked — the downloader verifies size
+/// and sha256 against the signed manifest itself (DECISIONS §7). The version
+/// is validated as strict semver BEFORE it becomes a path component, so a
+/// traversal attempt is a 400 and never a file read.
+async fn release_bin(
+    State(state): State<Arc<NodeState>>,
+    axum::extract::Query(q): axum::extract::Query<ReleaseBinQuery>,
+) -> Response {
+    // Strict semver first: the grammar admits only [0-9A-Za-z.+-], no
+    // separator can slip into a path. Checked before anything else so a bad
+    // version is a 400 whatever this node has on disk.
+    if let Err(e) = semver::Version::parse(&q.version) {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("bad release version {:?}: {e}", q.version),
+        )
+            .into_response();
+    }
+    // Without a persist dir (tests, bare runs) there is no release storage
+    // and nothing to serve.
+    let Some(node_dir) = state.persist_path.as_deref().and_then(|p| p.parent()) else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("release {} not available here", q.version),
+        )
+            .into_response();
+    };
+    let version_dir = node_dir.join(crate::release::RELEASES_DIRNAME).join(&q.version);
+    // File name from the local manifest when it IS this release (one
+    // artifact per manifest in v1), else the default. The read guard lives
+    // for this one statement only.
+    let local = state
+        .release
+        .read()
+        .unwrap()
+        .as_ref()
+        .and_then(|a| serde_json::from_str::<crate::release::ReleaseManifest>(&a.payload).ok());
+    let file = crate::release::release_file_name(local.as_ref(), &q.version);
+    let path = version_dir.join(&file);
+    let meta = match tokio::fs::metadata(&path).await {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            return (
+                StatusCode::NOT_FOUND,
+                format!("release {} not available here", q.version),
+            )
+                .into_response()
+        }
+    };
+    let handle = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                format!("release {} not available here", q.version),
+            )
+                .into_response()
+        }
+    };
+    // 64 KiB chunks off the disk; the stream ends after one read error.
+    use tokio::io::AsyncReadExt;
+    let stream = futures_util::stream::unfold(
+        (handle, vec![0u8; 65536], false),
+        |(mut f, mut buf, dead)| async move {
+            if dead {
+                return None;
+            }
+            match f.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => Some((
+                    Ok(axum::body::Bytes::copy_from_slice(&buf[..n])),
+                    (f, buf, false),
+                )),
+                Err(e) => Some((Err(e), (f, buf, true))),
+            }
+        },
+    );
+    let mut resp = Response::new(axum::body::Body::from_stream(stream));
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/octet-stream"),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_LENGTH,
+        axum::http::HeaderValue::from_str(&meta.len().to_string()).expect("content-length is digits"),
+    );
+    resp
 }
 
 // ---------- router ----------
@@ -1145,6 +1451,15 @@ pub fn router(state: Arc<NodeState>) -> Router {
         .route(
             "/api/channel",
             post(channel_set).delete(channel_clear).route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            )),
+        )
+        // Stage 4: release binary pull — a peer fetches `<v>` from us; the
+        // downloader verifies size + sha256 against the signed manifest.
+        .route(
+            "/api/release/bin",
+            get(release_bin).route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 auth_middleware,
             )),
@@ -2885,5 +3200,297 @@ mod tests {
         let evs = read_events(&events_path);
         assert_eq!(evs.len(), 1, "expected exactly one event, got: {evs:?}");
         assert_eq!(evs[0].target, "node:2");
+    }
+
+    // ---------- stage 4: release pull (GET /api/release/bin + client) ----------
+
+    /// A node with a persist dir and a `releases/0.3.0/echoeye` stub (70 KB,
+    /// crosses the 64 KiB stream buffer) behind a live router. Returns
+    /// (node dir, state, `127.0.0.1:<port>`, file bytes).
+    async fn release_serving_node(tag: &str) -> (PathBuf, Arc<NodeState>, String, Vec<u8>) {
+        let dir = std::env::temp_dir().join(format!("em-release-node-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(NodeState::with_persist(
+            NetworkConfig::bootstrap("test-secret".into(), "n1".into()),
+            dir.join("network.toml"),
+        ));
+        let body: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+        let vdir = dir.join("releases").join("0.3.0");
+        std::fs::create_dir_all(&vdir).unwrap();
+        std::fs::write(vdir.join("echoeye"), &body).unwrap();
+        let port = spawn_node_router(&state).await;
+        (dir, state, format!("127.0.0.1:{port}"), body)
+    }
+
+    /// A fresh empty dir for the downloading side.
+    fn release_download_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("em-release-dl-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A manifest artifact stub describing exactly the bytes in `body` —
+    /// what the updater takes from the verified manifest.
+    fn artifact_for(body: &[u8]) -> crate::release::PlatformArtifact {
+        use sha2::Digest;
+        crate::release::PlatformArtifact {
+            target: crate::release::current_target(),
+            file: "echoeye".into(),
+            size: body.len() as u64,
+            sha256: hex::encode(sha2::Sha256::digest(body)),
+            min_runner: "0.3.0".into(),
+        }
+    }
+
+    /// A source with a direct address, or an ssh-only one (no address).
+    fn release_source(
+        id: u32,
+        address: Option<&str>,
+        seen_at_ms: Option<u64>,
+        is_parent: bool,
+    ) -> ReleaseSource {
+        let ssh = if address.is_none() {
+            Some(crate::config::SshDial {
+                host: "peer".into(),
+                port: 22,
+                user: "root".into(),
+                forward_host: None,
+                forward_port: None,
+            })
+        } else {
+            None
+        };
+        ReleaseSource {
+            id,
+            address: address.map(str::to_string),
+            ssh,
+            seen_at_ms,
+            is_parent,
+        }
+    }
+
+    #[tokio::test]
+    async fn release_bin_serves_file_behind_auth_with_strict_version() {
+        let dir = release_download_dir("serve");
+        let state = Arc::new(NodeState::with_persist(
+            NetworkConfig::bootstrap("test-secret".into(), "n1".into()),
+            dir.join("network.toml"),
+        ));
+        let port = spawn_node_router(&state).await;
+        let addr = format!("127.0.0.1:{port}");
+        let nc = NodeClient::new("test-secret".into(), 1);
+        let url = format!("http://{addr}/api/release/bin?version=0.3.0");
+
+        // Nothing on disk yet -> 404 (with valid auth).
+        let r = nc.http.get(&url).headers(nc.auth_headers()).send().await.unwrap();
+        assert_eq!(r.status(), 404);
+        assert!(r.text().await.unwrap().contains("not available here"));
+
+        let body: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+        let vdir = dir.join("releases").join("0.3.0");
+        std::fs::create_dir_all(&vdir).unwrap();
+        std::fs::write(vdir.join("echoeye"), &body).unwrap();
+
+        // No auth headers -> 401 (the middleware guards the route).
+        let r = reqwest::Client::new().get(&url).send().await.unwrap();
+        assert_eq!(r.status(), 401);
+
+        // With auth -> 200, content-length = size, byte-exact body.
+        let r = nc.http.get(&url).headers(nc.auth_headers()).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(
+            r.headers().get("content-length").and_then(|v| v.to_str().ok()),
+            Some(body.len().to_string().as_str())
+        );
+        assert_eq!(
+            r.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        let got = r.bytes().await.unwrap();
+        assert_eq!(got.as_ref(), body.as_slice());
+
+        // Unknown version -> 404.
+        let r = nc
+            .http
+            .get(format!("http://{addr}/api/release/bin?version=0.4.0"))
+            .headers(nc.auth_headers())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+
+        // Traversal / non-semver -> 400, never a file read.
+        for v in ["..%2F..%2Fetc", "v0.3.0", "..", ""] {
+            let r = nc
+                .http
+                .get(format!("http://{addr}/api/release/bin?version={v}"))
+                .headers(nc.auth_headers())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 400, "version={v:?}");
+        }
+
+        // A node without a persist dir has no release storage: 404.
+        let bare = test_state();
+        let bare_port = spawn_node_router(&bare).await;
+        let r = nc
+            .http
+            .get(format!("http://127.0.0.1:{bare_port}/api/release/bin?version=0.3.0"))
+            .headers(nc.auth_headers())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_release_bin_downloads_verifies_and_installs() {
+        let (dir_a, _state_a, addr_a, body) = release_serving_node("fetch-ok").await;
+        let dir_b = release_download_dir("fetch-ok");
+        let artifact = artifact_for(&body);
+        let nc = NodeClient::new("test-secret".into(), 2);
+
+        let got = nc.fetch_release_bin(&addr_a, "0.3.0", &artifact, &dir_b).await.unwrap();
+        let expected = dir_b.join("releases").join("0.3.0").join("echoeye");
+        assert_eq!(got, expected);
+        assert_eq!(std::fs::read(&expected).unwrap(), body);
+        assert!(
+            !dir_b.join("releases").join("0.3.0").join("echoeye.part").exists(),
+            ".part renamed away"
+        );
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&expected).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755, "installed binary is executable, mode {mode:o}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn fetch_release_bin_rejects_wrong_size_and_wrong_hash() {
+        let (dir_a, _state_a, addr_a, body) = release_serving_node("fetch-bad").await;
+        let dir_b = release_download_dir("fetch-bad");
+        let good = artifact_for(&body);
+        let nc = NodeClient::new("test-secret".into(), 2);
+        let installed = dir_b.join("releases").join("0.3.0").join("echoeye");
+        let part = dir_b.join("releases").join("0.3.0").join("echoeye.part");
+
+        // (1) the manifest says the file is one byte shorter than the source
+        //     sends -> stream cut on the extra byte, nothing installed
+        let mut stub = good.clone();
+        stub.size = body.len() as u64 - 1;
+        let err = nc.fetch_release_bin(&addr_a, "0.3.0", &stub, &dir_b).await.unwrap_err();
+        assert!(matches!(&err, FetchFail::BadSource(_)), "{err:?}");
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        assert!(!part.exists(), "no .part left");
+        assert!(!installed.exists(), "nothing installed");
+
+        // (2) size right, sha256 from another file -> hash mismatch
+        let mut stub = good.clone();
+        stub.sha256 = "00".repeat(32);
+        let err = nc.fetch_release_bin(&addr_a, "0.3.0", &stub, &dir_b).await.unwrap_err();
+        assert!(matches!(&err, FetchFail::BadSource(_)), "{err:?}");
+        assert!(err.to_string().contains("sha256 mismatch"), "{err}");
+        assert!(!part.exists(), "no .part left");
+        assert!(!installed.exists(), "nothing installed");
+
+        // (3) the source does not have that version -> HTTP 404 -> BadSource
+        let err = nc.fetch_release_bin(&addr_a, "0.4.0", &good, &dir_b).await.unwrap_err();
+        assert!(
+            matches!(&err, FetchFail::BadSource(s) if s.contains("HTTP 404")),
+            "{err:?}"
+        );
+        assert!(!dir_b.join("releases").join("0.4.0").exists(), "no dir for a version never fetched");
+
+        // (4) a non-semver version is refused on the client before any request
+        let err = nc.fetch_release_bin(&addr_a, "../x", &good, &dir_b).await.unwrap_err();
+        assert!(
+            matches!(&err, FetchFail::Local(s) if s.contains("bad release version")),
+            "{err:?}"
+        );
+        assert!(!dir_b.join("releases").join("x").exists());
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn fetch_release_rotates_sources_with_limit_of_three() {
+        let (dir_a, state_a, addr_a, body) = release_serving_node("fetch-rotate").await;
+        let artifact = artifact_for(&body);
+        let nc = NodeClient::new("test-secret".into(), 2);
+        // Port 1 on loopback: an immediate connection refused, no timeout wait.
+        let dead = release_source(9, Some("127.0.0.1:1"), None, false);
+        let live = release_source(1, Some(addr_a.as_str()), None, false);
+
+        // dead first, live second -> the file arrives
+        let dir_b = release_download_dir("fetch-rotate-ok");
+        let got = nc
+            .fetch_release(&state_a, vec![dead.clone(), live.clone()], "0.3.0", &artifact, &dir_b)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&got).unwrap(), body);
+
+        // three dead sources ahead -> the limit of 3 stops before the live one
+        let dir_c = release_download_dir("fetch-rotate-limit");
+        let err = nc
+            .fetch_release(
+                &state_a,
+                vec![dead.clone(), dead.clone(), dead.clone(), live.clone()],
+                "0.3.0",
+                &artifact,
+                &dir_c,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(&err, FetchFail::Transport(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("all 3 sources failed"), "{msg}");
+        assert!(msg.contains("#9"), "{msg}");
+        assert!(!dir_c.join("releases").exists(), "nothing written to disk");
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&dir_c);
+    }
+
+    #[test]
+    fn release_sources_ordered_parent_address_ssh_only_freshness() {
+        let s1 = release_source(1, Some("10.0.0.1:1"), Some(100), false);
+        let s2 = release_source(2, None, Some(999), false); // ssh-only, freshest
+        let s3 = release_source(3, None, None, true); // parent, ssh-only, never seen
+        let s4 = release_source(4, Some("10.0.0.4:4"), Some(200), false);
+        let s5 = release_source(5, Some("10.0.0.5:5"), Some(100), false); // same evidence as s1
+        let s6 = release_source(6, None, Some(50), false);
+        let ids: Vec<u32> = order_release_sources(vec![s1, s2, s3, s4, s5, s6])
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        // parent (3) -> addressed by freshness desc (4, 1, 5; 1 before 5 = stable)
+        // -> ssh-only by freshness (2, 6); never-seen would go last in its group.
+        assert_eq!(ids, vec![3, 4, 1, 5, 2, 6]);
+
+        // Two parents: the addressed one goes first (direct HTTP before a tunnel);
+        // only fully equal sources keep their incoming order.
+        let p1 = release_source(11, None, None, true);
+        let p2 = release_source(12, Some("x:1"), Some(1), true);
+        let ids: Vec<u32> = order_release_sources(vec![p1, p2]).iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![12, 11]);
+
+        // Fully equal sources (same address, same freshness) keep their incoming order.
+        let e1 = release_source(21, Some("y:1"), Some(7), false);
+        let e2 = release_source(22, Some("y:1"), Some(7), false);
+        let ids: Vec<u32> = order_release_sources(vec![e1, e2]).iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![21, 22]);
+
+        // Empty list is fine.
+        assert!(order_release_sources(Vec::new()).is_empty());
     }
 }
