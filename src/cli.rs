@@ -359,9 +359,13 @@ pub async fn run(dir: &str) -> Result<()> {
     // Binary releases (stage 7b-1): the update loop — a `Tick` every 15 s,
     // the facts and the wave gate, the download up to `staged`. Spawned
     // AFTER the start half on purpose: its first tick must read the state
-    // `start_update` has just written. The neighbours' `relstat` come as an
-    // empty list until stage 8 swaps in the gossip table.
-    let peers: crate::release::PeerSource = Arc::new(Vec::new);
+    // `start_update` has just written. The neighbours' `relstat` come from
+    // the gossip table `relstat` (stage 8a).
+    let table = state.clone();
+    let peers: crate::release::PeerSource = Arc::new(move || {
+        let now_ms = crate::checks::chrono_pseudo::Ts::now().unix_ms();
+        table.peer_relstats(now_ms)
+    });
     crate::release::spawn_update_loop(state.clone(), crate::release::UpdateLoopOptions::new(peers));
 
     transport::serve(state, &cfg.net.listen_host, cfg.net.listen_port).await
@@ -730,6 +734,7 @@ pub async fn status(dir: &str) -> Result<()> {
                 docker: Vec::new(),
                 channels: None,
                 release: None,
+                relstat: None,
             },
             false,
         ),

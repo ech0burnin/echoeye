@@ -123,6 +123,36 @@ pub struct NodeState {
     /// `spawn_update_loop` publishes its sender; [`NodeState::update_commands`]
     /// hands out a closed handle then (every call is an `Err`). Runtime-only.
     pub update_commands: Arc<RwLock<Option<crate::release::UpdateCommands>>>,
+    /// Binary releases (stage 8a, DECISIONS §8): own `relstat` for the gossip
+    /// snapshot — what THIS node runs, has verified on disk and why it
+    /// waits. Published ONLY by the update loop (`UpdateLoop::publish_relstat`
+    /// at start, after every tick and after every command); `snapshot_msg`
+    /// just reads it, so no disk I/O happens per gossip round. `None` = not
+    /// published (no persist dir, a read error) → the key is absent on the
+    /// wire, as on a legacy node. Runtime-only.
+    pub relstat: Arc<RwLock<Option<crate::release::NodeReleaseStatus>>>,
+    /// Binary releases (stage 8a): the neighbours' `relstat`, latest per node
+    /// id — filled by BOTH receive paths (`gossip_round` and the push handler
+    /// `gossip`) with the LOCAL receive time; last write wins, own id is
+    /// never stored. Readers get the fresh rows only
+    /// ([`NodeState::peer_relstats`]). Runtime-only.
+    pub relstat_table: Arc<RwLock<std::collections::HashMap<u32, RelstatEntry>>>,
+}
+
+/// How long a neighbour's `relstat` stays visible after it was heard: a row
+/// older than this is dropped by [`NodeState::peer_relstats`] — a node that
+/// left the mesh must not sit in the wave gate's view forever. 10 minutes =
+/// many gossip rounds (one per few seconds), so a live neighbour never ages
+/// out.
+pub const RELSTAT_FRESH_MS: u64 = 10 * 60 * 1000;
+
+/// One row of [`NodeState::relstat_table`]: a neighbour's last `relstat` and
+/// the LOCAL unix ms it was received at (not the peer's clock — the mesh has
+/// no shared time).
+#[derive(Debug, Clone)]
+pub struct RelstatEntry {
+    pub status: crate::release::NodeReleaseStatus,
+    pub heard_at_ms: u64,
 }
 
 impl NodeState {
@@ -150,6 +180,8 @@ impl NodeState {
             gossip_ok_rounds: std::sync::atomic::AtomicU64::new(0),
             update_config: Arc::new(RwLock::new(crate::release::UpdateConfig::default())),
             update_commands: Arc::new(RwLock::new(None)),
+            relstat: Arc::new(RwLock::new(None)),
+            relstat_table: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
     }
 
@@ -175,6 +207,8 @@ impl NodeState {
             gossip_ok_rounds: std::sync::atomic::AtomicU64::new(0),
             update_config: Arc::new(RwLock::new(crate::release::UpdateConfig::default())),
             update_commands: Arc::new(RwLock::new(None)),
+            relstat: Arc::new(RwLock::new(None)),
+            relstat_table: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
     }
 
@@ -347,6 +381,66 @@ impl NodeState {
             .unwrap_or_else(crate::release::UpdateCommands::closed)
     }
 
+    /// Stage 8a: publish own `relstat`. Written only by the update loop
+    /// (`UpdateLoop::publish_relstat`, after a tick or a command); the
+    /// reader is `snapshot_msg`.
+    pub fn set_relstat(&self, status: crate::release::NodeReleaseStatus) {
+        *self.relstat.write().unwrap() = Some(status);
+    }
+
+    /// Stage 8a: own `relstat` (a copy — no guard outlives this call).
+    pub fn relstat(&self) -> Option<crate::release::NodeReleaseStatus> {
+        self.relstat.read().unwrap().clone()
+    }
+
+    /// Stage 8a: store a neighbour's `relstat` — latest per node id, with the
+    /// LOCAL receive time. `None` (absent or undecodable) leaves the table as
+    /// it is; own id is never stored. Every arrival rewrites the row
+    /// (last write wins, no counter); `true` = a row was added or changed.
+    pub fn apply_relstat(
+        &self,
+        from: u32,
+        incoming: Option<&crate::release::NodeReleaseStatus>,
+    ) -> bool {
+        let Some(incoming) = incoming else { return false };
+        // Copy own id out and drop the read guard BEFORE the table lock
+        // (never hold two guards here).
+        let self_id = self.cfg.read().unwrap().self_id;
+        if from == self_id {
+            return false;
+        }
+        let mut table = self.relstat_table.write().unwrap();
+        let changed = match table.get(&from) {
+            Some(row) => row.status != *incoming,
+            None => true,
+        };
+        table.insert(
+            from,
+            RelstatEntry {
+                status: incoming.clone(),
+                heard_at_ms: crate::checks::chrono_pseudo::Ts::now().unix_ms(),
+            },
+        );
+        changed
+    }
+
+    /// Stage 8a: the fresh neighbours' `relstat` — heard not earlier than
+    /// [`RELSTAT_FRESH_MS`] before `now_ms` — by node id ascending, so the
+    /// wave gate's reason texts and the source order are stable.
+    pub fn peer_relstats(&self, now_ms: u64) -> Vec<crate::release::PeerRelstat> {
+        let table = self.relstat_table.read().unwrap();
+        let mut rows: Vec<(u32, &RelstatEntry)> = Vec::new();
+        for (id, row) in table.iter() {
+            if now_ms.saturating_sub(row.heard_at_ms) <= RELSTAT_FRESH_MS {
+                rows.push((*id, row));
+            }
+        }
+        rows.sort_by_key(|(id, _)| *id);
+        rows.iter()
+            .map(|(id, row)| crate::release::PeerRelstat::new(id.to_string(), &row.status))
+            .collect()
+    }
+
     /// Atomically persist the current config view (tmp file + rename).
     /// Best-effort: persistence failure is logged, never fatal.
     pub fn persist(&self) {
@@ -393,6 +487,9 @@ impl NodeState {
         // know one; None stays off the wire (skip rule), so snapshots of
         // nodes without a release are byte-identical to pre-stage-3.
         let release = self.release.read().unwrap().clone();
+        // Stage 8a: own relstat is PUBLISHED by the update loop (after every
+        // tick/command); here it is only read — no disk I/O per round.
+        let relstat = self.relstat.read().unwrap().clone();
         GossipMessage {
             from: g.self_id,
             revision: g.revision,
@@ -405,6 +502,7 @@ impl NodeState {
             docker,
             channels,
             release,
+            relstat,
         }
     }
 }
@@ -464,6 +562,18 @@ pub struct GossipMessage {
         deserialize_with = "crate::release::deserialize_release_gossip"
     )]
     pub release: Option<crate::release::ReleaseAnnounce>,
+    /// Stage 8a (DECISIONS §8): the sender's own release status — what it
+    /// runs, has on disk and why it waits. Absent = a legacy node (< 0.3.0)
+    /// or a node that has not published yet; decoded leniently
+    /// (release::deserialize_relstat_gossip) so an unknown shape from a
+    /// newer binary becomes None instead of failing the whole message.
+    /// Old binaries ignore the field (no deny_unknown_fields here).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::release::deserialize_relstat_gossip"
+    )]
+    pub relstat: Option<crate::release::NodeReleaseStatus>,
 }
 
 /// One liveness observation: node `id` was directly reachable at `at_ms`
@@ -792,6 +902,7 @@ pub async fn gossip_round(state: &NodeState, client: &NodeClient) -> Vec<(u32, O
                 crate::docker::merge_docker_probes(&state.docker, &reply.docker);
                 state.apply_channel(reply.channels.as_ref());
                 state.apply_release(reply.release.as_ref());
+                state.apply_relstat(reply.from, reply.relstat.as_ref());
                 merge_seen(&state.evidence, &reply.seen);
                 state.record_seen(peer_id, crate::checks::chrono_pseudo::Ts::now().unix_ms());
                 set_edge_latency(&state.cfg, self_id, peer_id, ms);
@@ -980,6 +1091,7 @@ async fn gossip(
     crate::docker::merge_docker_probes(&state.docker, &msg.docker);
     state.apply_channel(msg.channels.as_ref());
     state.apply_release(msg.release.as_ref());
+    state.apply_relstat(msg.from, msg.relstat.as_ref());
     merge_seen(&state.evidence, &msg.seen);
     state.record_seen(msg.from, crate::checks::chrono_pseudo::Ts::now().unix_ms());
     state.persist();
@@ -1759,6 +1871,7 @@ mod tests {
             edges: vec![EdgeEntry { a: 2, b: 1, latency_ms: Some(7) }],
             probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None,
             release: None,
+            relstat: None,
         };
         merge_into(&shared, &msg);
         let g = shared.read().unwrap();
@@ -1781,6 +1894,7 @@ mod tests {
             edges: vec![],
             probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None,
             release: None,
+            relstat: None,
         };
         merge_into(&shared, &msg);
         let g = shared.read().unwrap();
@@ -1805,6 +1919,7 @@ mod tests {
             edges: vec![EdgeEntry { a: 1, b: 2, latency_ms: None }],
             probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None,
             release: None,
+            relstat: None,
         };
         merge_into(&shared, &msg);
         let g = shared.read().unwrap();
@@ -1833,6 +1948,7 @@ mod tests {
             edges: vec![EdgeEntry { a: 2, b: 1, latency_ms: Some(12) }],
             probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None,
             release: None,
+            relstat: None,
         };
         merge_into(&shared, &msg);
         let g = shared.read().unwrap();
@@ -1862,11 +1978,11 @@ mod tests {
         let msg_a_to_b = shared_a.read().unwrap().clone();
         merge_into(
             &shared_a,
-            &GossipMessage { from: 2, revision: msg_b_to_a.revision, nodes: msg_b_to_a.nodes.clone(), edges: msg_b_to_a.edges.clone(), probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None, release: None },
+            &GossipMessage { from: 2, revision: msg_b_to_a.revision, nodes: msg_b_to_a.nodes.clone(), edges: msg_b_to_a.edges.clone(), probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None, release: None, relstat: None },
         );
         merge_into(
             &shared_b,
-            &GossipMessage { from: 1, revision: msg_a_to_b.revision, nodes: msg_a_to_b.nodes.clone(), edges: msg_a_to_b.edges.clone(), probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None, release: None },
+            &GossipMessage { from: 1, revision: msg_a_to_b.revision, nodes: msg_a_to_b.nodes.clone(), edges: msg_a_to_b.edges.clone(), probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None, release: None, relstat: None },
         );
 
         let ga = shared_a.read().unwrap();
@@ -1902,6 +2018,7 @@ mod tests {
                 edges: vec![],
             probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None,
             release: None,
+            relstat: None,
             },
         );
         state.persist();
@@ -1944,6 +2061,7 @@ mod tests {
             edges: vec![],
             probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None,
             release: None,
+            relstat: None,
         };
         let reply = nc.gossip(&format!("127.0.0.1:{port}"), &msg).await.unwrap();
         assert_eq!(reply.from, 1);
@@ -2351,6 +2469,7 @@ mod tests {
             docker: vec![docker_probe_of(2, 1_000, &["searxng"])],
             channels: None,
             release: None,
+            relstat: None,
         };
         let reply = gossip(State(state.clone()), Json(msg)).await;
         let t = state.docker.read().unwrap();
@@ -2713,6 +2832,240 @@ mod tests {
             "B must hold A's release after one round"
         );
         assert_eq!(state_a.snapshot_msg().release.as_ref(), Some(&ann));
+    }
+
+    // ---------- stage 8a: relstat through gossip ----------
+
+    /// A full `relstat` for the tests: `running`, `have` and the wave as
+    /// given, no attempt, the `wait_reason` as given.
+    fn relstat_of(
+        running: &str,
+        have: &[&str],
+        mode: crate::release::UpdateMode,
+        wave: u32,
+        wait_reason: Option<&str>,
+    ) -> crate::release::NodeReleaseStatus {
+        crate::release::NodeReleaseStatus {
+            running: semver::Version::parse(running).unwrap(),
+            have: have.iter().map(|v| semver::Version::parse(v).unwrap()).collect(),
+            mode,
+            wave,
+            attempt: None,
+            wait_reason: wait_reason.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn snapshot_msg_without_relstat_keeps_field_off_the_wire() {
+        // A state that has not published (no update loop yet) must stay
+        // byte-identical to a pre-8a snapshot: the key never appears.
+        let state = test_state();
+        let msg = state.snapshot_msg();
+        assert!(msg.relstat.is_none());
+        let j = serde_json::to_value(&msg).unwrap();
+        assert!(j.get("relstat").is_none(), "skip rule keeps None off the wire");
+        assert!(!serde_json::to_string(&msg).unwrap().contains("\"relstat\""));
+    }
+
+    #[test]
+    fn snapshot_msg_carries_relstat() {
+        let state = test_state();
+        state.set_relstat(relstat_of(
+            "0.3.0",
+            &["0.2.0", "0.3.0"],
+            crate::release::UpdateMode::Auto,
+            1,
+            Some("жду волну 0"),
+        ));
+        let msg = state.snapshot_msg();
+        let rs = msg.relstat.as_ref().expect("relstat published");
+        assert_eq!(rs.running, semver::Version::parse("0.3.0").unwrap());
+        assert_eq!(rs.mode, crate::release::UpdateMode::Auto);
+        assert_eq!(rs.wave, 1);
+        assert!(rs.attempt.is_none());
+        let j = serde_json::to_value(&msg).unwrap();
+        assert_eq!(j["relstat"]["running"], "0.3.0");
+        assert_eq!(j["relstat"]["have"].as_array().unwrap().len(), 2);
+        assert_eq!(j["relstat"]["have"][0], "0.2.0");
+        assert_eq!(j["relstat"]["wait_reason"], "жду волну 0");
+        assert_eq!(j["relstat"]["mode"], "auto");
+        assert_eq!(j["relstat"]["wave"], 1);
+        assert!(j["relstat"].get("attempt").is_none(), "no attempt = no key");
+        // the wire round trip keeps it whole
+        let back: GossipMessage =
+            serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
+        assert_eq!(back.relstat, msg.relstat);
+    }
+
+    #[test]
+    fn relstat_gossip_is_lenient() {
+        // A NEWER binary gossiping another relstat shape — or plain garbage —
+        // must not break topology exchange on this binary:
+        // release::deserialize_relstat_gossip turns it into None, the rest
+        // of the message parses as usual.
+        for raw in [
+            r#"{ "from": 2, "revision": 1, "nodes": [], "edges": [], "probes": [], "seen": [],
+                 "relstat": "legacy" }"#,
+            r#"{ "from": 2, "revision": 1, "nodes": [], "edges": [], "probes": [], "seen": [],
+                 "relstat": { "wave": 1 } }"#,
+        ] {
+            let msg: GossipMessage =
+                serde_json::from_str(raw).expect("undecodable relstat must not fail the message");
+            assert!(msg.relstat.is_none(), "undecodable relstat degrades to None");
+            assert_eq!(msg.from, 2, "the rest of the message is intact");
+        }
+    }
+
+    #[test]
+    fn apply_relstat_stores_latest_per_node_and_skips_self() {
+        let state = test_state();
+        let self_id = state.cfg.read().unwrap().self_id;
+        let rs = relstat_of("0.3.0", &["0.3.0"], crate::release::UpdateMode::Auto, 1, Some("жду волну 0"));
+        assert!(state.apply_relstat(2, Some(&rs)), "a new row");
+        {
+            let table = state.relstat_table.read().unwrap();
+            assert_eq!(table.len(), 1);
+            assert_eq!(table.get(&2).unwrap().status, rs);
+        }
+        // the same node with another reason: ONE row, the new one
+        let rs2 = relstat_of("0.3.0", &["0.3.0"], crate::release::UpdateMode::Auto, 1, Some("жду волну 1"));
+        assert!(state.apply_relstat(2, Some(&rs2)), "a changed row");
+        assert!(!state.apply_relstat(2, Some(&rs2)), "the same row again is no change");
+        {
+            let table = state.relstat_table.read().unwrap();
+            assert_eq!(table.len(), 1);
+            assert_eq!(table.get(&2).unwrap().status, rs2);
+        }
+        // None — absent or undecodable — never touches the table
+        assert!(!state.apply_relstat(2, None));
+        assert!(!state.apply_relstat(9, None));
+        {
+            let table = state.relstat_table.read().unwrap();
+            assert_eq!(table.len(), 1);
+            assert_eq!(table.get(&2).unwrap().status, rs2);
+            assert!(table.get(&9).is_none());
+        }
+        // own id is never stored, whatever the status
+        assert!(!state.apply_relstat(self_id, Some(&rs)));
+        {
+            let table = state.relstat_table.read().unwrap();
+            assert_eq!(table.len(), 1);
+            assert!(table.get(&self_id).is_none());
+        }
+        // the view is sorted by id and carries `have`
+        let peers = state.peer_relstats(crate::checks::chrono_pseudo::Ts::now().unix_ms());
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].node, "2");
+        assert_eq!(peers[0].have, rs2.have);
+    }
+
+    #[test]
+    fn peer_relstats_drops_stale_entries_and_sorts_by_id() {
+        let state = test_state();
+        let t0: u64 = 1_000_000;
+        let rs7 = relstat_of("0.3.0", &["0.2.0", "0.3.0"], crate::release::UpdateMode::Auto, 0, None);
+        let rs3 = relstat_of("0.2.0", &["0.2.0"], crate::release::UpdateMode::Manual, 9, None);
+        // the receive time is set directly — the table is filled by hand,
+        // 7 before 3 so that an insertion order would fail the sort check
+        state.relstat_table.write().unwrap().insert(
+            7,
+            RelstatEntry { status: rs7.clone(), heard_at_ms: t0 },
+        );
+        state.relstat_table.write().unwrap().insert(
+            3,
+            RelstatEntry { status: rs3.clone(), heard_at_ms: t0 },
+        );
+        let peers = state.peer_relstats(t0 + RELSTAT_FRESH_MS);
+        let ids: Vec<&str> = peers.iter().map(|p| p.node.as_str()).collect();
+        assert_eq!(ids, vec!["3", "7"], "by id ascending; the boundary is still fresh");
+        assert_eq!(peers[0].have, rs3.have, "have is carried into the view");
+        assert_eq!(peers[1].have, rs7.have);
+        assert_eq!(peers[1].running, rs7.running);
+        assert_eq!(peers[1].wave, 0);
+        assert!(
+            state.peer_relstats(t0 + RELSTAT_FRESH_MS + 1).is_empty(),
+            "a row older than the window is dropped"
+        );
+        // the rows are still in the table — only the reader filters
+        assert_eq!(state.relstat_table.read().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn gossip_handler_stores_sender_relstat() {
+        // the inbound merge site (transport::gossip handler) stores the
+        // SENDER's row — keyed by `from`, not by a node named inside
+        let state = test_state();
+        let rs = relstat_of("0.3.0", &["0.3.0"], crate::release::UpdateMode::Auto, 1, None);
+        let mut msg = test_state().snapshot_msg();
+        msg.from = 2;
+        msg.relstat = Some(rs.clone());
+        let reply = gossip(State(state.clone()), Json(msg)).await;
+        let table = state.relstat_table.read().unwrap();
+        assert_eq!(table.len(), 1, "the sender's row, and only it");
+        assert_eq!(table.get(&2).unwrap().status, rs);
+        drop(table);
+        let peers = state.peer_relstats(crate::checks::chrono_pseudo::Ts::now().unix_ms());
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].node, "2");
+        assert_eq!(peers[0].have, vec![semver::Version::parse("0.3.0").unwrap()]);
+        // this state published nothing: its own reply carries no relstat
+        assert!(reply.0.relstat.is_none());
+    }
+
+    #[tokio::test]
+    async fn relstat_reaches_peer_over_live_push_pull() {
+        // ONE round: A pushes (B's gossip handler = push merge), B replies
+        // with its snapshot (A merges the reply = pull merge).
+        let cfg_a = NetworkConfig::bootstrap("test-secret".into(), "node-1".into());
+        let mut cfg_b = NetworkConfig::bootstrap("test-secret".into(), "node-2".into());
+        cfg_b.self_id = 2;
+        cfg_b.nodes[0].id = 2;
+        cfg_b.recompute_hash();
+
+        let rs = relstat_of(
+            "0.3.0",
+            &["0.2.0", "0.3.0"],
+            crate::release::UpdateMode::Auto,
+            1,
+            Some("жду волну 0"),
+        );
+        let state_a = Arc::new(NodeState::new(cfg_a));
+        let state_b = Arc::new(NodeState::new(cfg_b));
+        let a_id = state_a.cfg.read().unwrap().self_id;
+        state_a.set_relstat(rs.clone());
+        assert!(state_b.snapshot_msg().relstat.is_none());
+
+        let lb = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_b = lb.local_addr().unwrap().port();
+        let sb = state_b.clone();
+        tokio::spawn(async move { axum::serve(lb, router(sb)).await.unwrap() });
+
+        {
+            let mut g = state_a.cfg.write().unwrap();
+            g.nodes.push(NodeEntry {
+                id: 2,
+                name: "node-2".into(),
+                public_key: None,
+                address: Some(format!("127.0.0.1:{port_b}")),
+                ssh: None,
+            });
+            g.recompute_hash();
+        }
+
+        let res = gossip_round(&state_a, &NodeClient::new("test-secret".into(), 1)).await;
+        assert!(res[0].1.is_some(), "gossip must succeed");
+        // B took A's relstat through the push handler, `have` included
+        let now_ms = crate::checks::chrono_pseudo::Ts::now().unix_ms();
+        let peers_b = state_b.peer_relstats(now_ms);
+        assert_eq!(peers_b.len(), 1, "B must hold exactly A's row after one round");
+        assert_eq!(peers_b[0].node, a_id.to_string());
+        assert_eq!(peers_b[0].running, rs.running);
+        assert_eq!(peers_b[0].have, rs.have);
+        assert_eq!(peers_b[0].wave, 1);
+        // A merged B's reply too — but B published nothing, so A has no row
+        // (and never its own one)
+        assert!(state_a.peer_relstats(now_ms).is_empty());
+        assert!(state_a.relstat_table.read().unwrap().get(&a_id).is_none());
     }
 
     // ---------- M4.4-b: channel API (parent gate + bump) ----------

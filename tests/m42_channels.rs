@@ -726,6 +726,7 @@ async fn incoming_lower_channel_version_is_ignored() {
         docker: Vec::new(),
         channels: Some(v5.clone()),
         release: None,
+        relstat: None,
     };
     let reply = obs
         .gossip(&mesh.n2().addr, &stale)

@@ -236,6 +236,29 @@ where
     }
 }
 
+/// Deserialize the gossip `relstat` field leniently, exactly as
+/// [`deserialize_release_gossip`]: absent → `None`; a value that does not
+/// decode into a [`NodeReleaseStatus`] — a future wire shape from a newer
+/// binary, a bare string, an object without `running` — becomes `None` too
+/// instead of failing the WHOLE topology message. The node then looks legacy
+/// until it is upgraded; a plain wrong shape is a debug log, nothing more.
+pub fn deserialize_relstat_gossip<'de, D>(d: D) -> Result<Option<NodeReleaseStatus>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(d)?;
+    match raw {
+        None => Ok(None),
+        Some(v) => match serde_json::from_value::<NodeReleaseStatus>(v) {
+            Ok(rs) => Ok(Some(rs)),
+            Err(e) => {
+                tracing::debug!(error = %e, "ignoring undecodable relstat");
+                Ok(None)
+            }
+        },
+    }
+}
+
 /// Outcome of [`merge_release`] — a pure decision; the caller
 /// (`NodeState::apply_release`) owns logging and persistence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1082,6 +1105,8 @@ pub struct PeerRelstat {
     pub node: String,
     pub wave: u32,
     pub running: semver::Version,
+    /// Verified `releases/<v>/` of the peer — the source pick by `have` (not in 8a).
+    pub have: Vec<semver::Version>,
     pub attempt: Option<NodeAttempt>,
 }
 
@@ -1092,6 +1117,7 @@ impl PeerRelstat {
             node: node.into(),
             wave: status.wave,
             running: status.running.clone(),
+            have: status.have.clone(),
             attempt: status.attempt.clone(),
         }
     }
@@ -3454,7 +3480,9 @@ impl UpdateLoop {
 /// for a tick nor starts one, and the tick timer is not moved by it. The
 /// sending end is published in `NodeState::update_commands` before the
 /// task is spawned. A failed tick is an error log, never the end of the
-/// task; between ticks the task holds nothing.
+/// task; between ticks the task holds nothing. After the start, after every
+/// tick and after every command the loop publishes own `relstat` into
+/// `NodeState` (stage 8a); a command publishes before the restart.
 pub fn spawn_update_loop(
     state: std::sync::Arc<crate::transport::NodeState>,
     opts: UpdateLoopOptions,
@@ -3466,6 +3494,7 @@ pub fn spawn_update_loop(
     state.set_update_commands(UpdateCommands { tx });
     tokio::spawn(async move {
         let mut update = UpdateLoop::new(state, opts);
+        update.publish_relstat();
         let timer = tokio::time::sleep(period);
         tokio::pin!(timer);
         loop {
@@ -3477,6 +3506,7 @@ pub fn spawn_update_loop(
                     if let Err(e) = update.tick().await {
                         tracing::error!(error = %format!("{e:#}"), "update loop: tick failed");
                     }
+                    update.publish_relstat();
                 }
                 cmd = rx.recv() => {
                     let Some((cmd, reply)) = cmd else {
@@ -3484,6 +3514,7 @@ pub fn spawn_update_loop(
                     };
                     let (result, restart) = update.command(cmd);
                     let _ = reply.send(result);
+                    update.publish_relstat();
                     if let Some(unit) = restart {
                         update.run_restart(unit).await;
                     }
@@ -3491,6 +3522,39 @@ pub fn spawn_update_loop(
             }
         }
     })
+}
+
+/// Own `relstat` for the gossip snapshot (stage 8a, DECISIONS §8): the
+/// version of THIS binary — never the `current` link, which lies between
+/// the switch and the restart —, the verified `releases/<v>/` directories
+/// (`have`), the policy (`mode`, `wave`) and the state file's `attempt` /
+/// `wait_reason`. Reads the disk, so the update loop publishes the result
+/// after a tick or a command; `snapshot_msg` only reads it.
+pub fn load_own_relstat(dir: &Path, cfg: &UpdateConfig) -> Result<NodeReleaseStatus> {
+    let running = running_version()?;
+    let have = release_dirs(dir)?;
+    let st = load_update_state(dir)?;
+    Ok(st.relstat(&running, have, cfg.mode, cfg.wave))
+}
+
+impl UpdateLoop {
+    /// Publish own `relstat` into `NodeState` (stage 8a). No persist dir →
+    /// nothing to publish, the field stays as it was; a read error is a
+    /// warning with the path, the previous value stays too.
+    pub fn publish_relstat(&self) {
+        let Some(dir) = self.dir() else {
+            return;
+        };
+        let cfg = self.state.update_config();
+        match load_own_relstat(&dir, &cfg) {
+            Ok(rs) => self.state.set_relstat(rs),
+            Err(e) => tracing::warn!(
+                dir = %dir.display(),
+                error = %format!("{e:#}"),
+                "update loop: own relstat not published"
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5400,6 +5464,7 @@ mod update_tests {
             node: node.into(),
             wave,
             running: v(running),
+            have: Vec::new(),
             attempt: attempt.map(|(ver, outcome)| NodeAttempt {
                 version: v(ver),
                 outcome,
@@ -5528,6 +5593,56 @@ mod update_tests {
         assert_eq!(p.wave, 1);
         assert_eq!(p.running, running);
         assert_eq!(p.attempt, rs.attempt.clone());
+    }
+
+    /// Stage 8a: the own status for the gossip — running = THIS binary,
+    /// have = `releases/<v>/` newest first, mode/wave from the config,
+    /// attempt/wait_reason from the state file (none = a fresh Idle).
+    #[test]
+    fn load_own_relstat_reports_running_have_mode_wave() {
+        let dir = std::env::temp_dir().join(format!("em-release-own-relstat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(RELEASES_DIRNAME).join("0.3.0")).unwrap();
+        std::fs::create_dir_all(dir.join(RELEASES_DIRNAME).join("0.2.0")).unwrap();
+        let cfg = UpdateConfig {
+            mode: UpdateMode::Auto,
+            wave: 2,
+            ..UpdateConfig::default()
+        };
+
+        // no update-state.json: a fresh Idle, nothing attempted, no reason
+        let rs = load_own_relstat(&dir, &cfg).unwrap();
+        assert_eq!(rs.running, running_version().unwrap());
+        assert_eq!(rs.running, semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap());
+        assert_eq!(rs.have, vec![v("0.3.0"), v("0.2.0")], "newest first");
+        assert_eq!(rs.mode, UpdateMode::Auto);
+        assert_eq!(rs.wave, 2);
+        assert_eq!(rs.attempt, None);
+        assert_eq!(rs.wait_reason, None);
+
+        // the state file's attempt and reason come through as they are
+        let mut st = in_state(Waiting);
+        st.reason = "жду волну 1".into();
+        st.last_attempt = Some(AttemptRecord {
+            version: v("0.3.0"),
+            outcome: AttemptOutcome::RolledBack,
+            reason: "health".into(),
+            at: 1,
+        });
+        save_update_state(&dir, &st).unwrap();
+        let rs = load_own_relstat(&dir, &cfg).unwrap();
+        assert_eq!(rs.running, running_version().unwrap());
+        assert_eq!(
+            rs.attempt,
+            Some(NodeAttempt {
+                version: v("0.3.0"),
+                outcome: AttemptOutcome::RolledBack,
+            })
+        );
+        assert_eq!(rs.wait_reason.as_deref(), Some("жду волну 1"));
+        assert_eq!(rs.have, vec![v("0.3.0"), v("0.2.0")]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7423,6 +7538,7 @@ mod loop_tests {
             node: "7".into(),
             wave: 0,
             running: v(TARGET),
+            have: vec![],
             attempt: Some(NodeAttempt {
                 version: v(TARGET),
                 outcome: AttemptOutcome::RolledBack,
@@ -7481,6 +7597,7 @@ mod loop_tests {
             node: "1".into(),
             wave: 0,
             running: v(TARGET),
+            have: vec![],
             attempt: Some(NodeAttempt {
                 version: v(TARGET),
                 outcome: AttemptOutcome::Healthy,
@@ -7545,6 +7662,7 @@ mod loop_tests {
             node: "3".into(),
             wave: 9,
             running: v("0.2.0"),
+            have: vec![],
             attempt: None,
         };
         let pubkey = key.verifying_key();
@@ -8494,5 +8612,59 @@ mod loop_tests {
         );
         handle.abort();
         cleanup(&[&dir]);
+    }
+
+    /// 26. Stage 8a: the spawned loop publishes own `relstat` BEFORE the
+    /// first tick (60 s here) — at once, right after `UpdateLoop::new`.
+    #[tokio::test]
+    async fn loop_spawned_loop_publishes_relstat_before_first_tick() {
+        let key = test_key();
+        let (runner, _calls) = recording_runner();
+        let (dir, state, mut opts) =
+            staged_updater("relstat-spawn", &key, Some("echoeye.service"), runner).await;
+        opts.tick_secs = 60;
+        assert!(state.relstat().is_none(), "nothing is published before the spawn");
+        let handle = spawn_update_loop(state.clone(), opts);
+
+        // the publication is the task's first statement: a few scheduler
+        // turns are enough, no tick (60 s) and no real pause is involved
+        let mut published = state.relstat();
+        for _ in 0..20 {
+            if published.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            published = state.relstat();
+        }
+        let rs = published.expect("published before the first tick (60 s)");
+        assert_eq!(rs.running, running_version().unwrap(), "running = THIS binary, not the current link");
+        assert_eq!(rs.have, vec![v(TARGET), v("0.2.0")], "both releases on disk, newest first");
+        assert_eq!(rs.mode, UpdateMode::Auto);
+        assert_eq!(rs.wave, 0);
+        // the stand's state file is `staged`: no attempt, no reason to wait
+        assert_eq!(rs.attempt, None);
+        assert_eq!(rs.wait_reason, None);
+        // and it rides the snapshot
+        assert_eq!(state.snapshot_msg().relstat.as_ref(), Some(&rs));
+        handle.abort();
+        cleanup(&[&dir]);
+    }
+
+    /// 27. Stage 8a: a state without a persist dir (tests, embeddings) has
+    /// nothing to publish — `publish_relstat` is a no-op, no error either.
+    #[test]
+    fn loop_publish_relstat_without_persist_dir_is_a_noop() {
+        let state = Arc::new(NodeState::new(NetworkConfig::bootstrap(SECRET.into(), "no-dir".into())));
+        let opts = UpdateLoopOptions {
+            tick_secs: 60,
+            jitter_max_secs: 0,
+            peers: no_peers(),
+            restart_env: RestartEnv::default(),
+            restart: default_restart_runner(),
+        };
+        let update = UpdateLoop::new(state.clone(), opts);
+        update.publish_relstat();
+        assert!(state.relstat().is_none());
+        assert!(state.snapshot_msg().relstat.is_none());
     }
 }
