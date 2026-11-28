@@ -144,6 +144,12 @@ pub struct NodeState {
     /// never stored. Readers get the fresh rows only
     /// ([`NodeState::peer_relstats`]). Runtime-only.
     pub relstat_table: Arc<RwLock<std::collections::HashMap<u32, RelstatEntry>>>,
+    /// Binary releases (stage 8d, DECISIONS §8): clarified versions of the
+    /// LEGACY neighbours (a binary < 0.3.0 sends no `relstat`) — node id →
+    /// what its `/api/health` answered and when it was asked. Filled ONLY by
+    /// the update loop (at most one node per tick); `version: None` = asked,
+    /// no answer (a backoff marker). Readers get the fresh rows only.
+    pub legacy_versions: Arc<RwLock<std::collections::HashMap<u32, LegacyVersionEntry>>>,
 }
 
 /// How long a neighbour's `relstat` stays visible after it was heard: a row
@@ -153,6 +159,10 @@ pub struct NodeState {
 /// out.
 pub const RELSTAT_FRESH_MS: u64 = 10 * 60 * 1000;
 
+/// Stage 8d: how long one legacy clarification (an answer OR a failed
+/// ask) counts — the loop does not ask the same node again within it.
+pub const LEGACY_VERSION_TTL_MS: u64 = 5 * 60 * 1000;
+
 /// One row of [`NodeState::relstat_table`]: a neighbour's last `relstat` and
 /// the LOCAL unix ms it was received at (not the peer's clock — the mesh has
 /// no shared time).
@@ -160,6 +170,15 @@ pub const RELSTAT_FRESH_MS: u64 = 10 * 60 * 1000;
 pub struct RelstatEntry {
     pub status: crate::release::NodeReleaseStatus,
     pub heard_at_ms: u64,
+}
+
+/// Stage 8d: one row of [`NodeState::legacy_versions`] — the `version` a
+/// legacy node's `/api/health` gave (`None` = asked, none) and the LOCAL
+/// unix ms of the ask.
+#[derive(Debug, Clone)]
+pub struct LegacyVersionEntry {
+    pub version: Option<String>,
+    pub at_ms: u64,
 }
 
 impl NodeState {
@@ -190,6 +209,7 @@ impl NodeState {
             relstat: Arc::new(RwLock::new(None)),
             own_update: Arc::new(RwLock::new(None)),
             relstat_table: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            legacy_versions: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
     }
 
@@ -218,6 +238,7 @@ impl NodeState {
             relstat: Arc::new(RwLock::new(None)),
             own_update: Arc::new(RwLock::new(None)),
             relstat_table: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            legacy_versions: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
     }
 
@@ -461,6 +482,37 @@ impl NodeState {
         rows.sort_by_key(|(id, _)| *id);
         rows.iter()
             .map(|(id, row)| crate::release::PeerRelstat::new(id.to_string(), &row.status))
+            .collect()
+    }
+
+    /// Stage 8d: record one clarification of node `id` (`version` = `None`
+    /// when it was asked and gave none — a backoff marker); latest wins.
+    pub fn set_legacy_version(&self, id: u32, version: Option<String>, at_ms: u64) {
+        let mut table = self.legacy_versions.write().unwrap();
+        table.insert(id, LegacyVersionEntry { version, at_ms });
+    }
+
+    /// Stage 8d: the fresh clarifications — asked not earlier than
+    /// [`LEGACY_VERSION_TTL_MS`] before `now_ms` — a copy, no guard outlives
+    /// the call. For the update loop's choice of the next node to ask.
+    pub fn legacy_version_entries(
+        &self,
+        now_ms: u64,
+    ) -> std::collections::HashMap<u32, LegacyVersionEntry> {
+        let table = self.legacy_versions.read().unwrap();
+        table
+            .iter()
+            .filter(|(_, row)| now_ms.saturating_sub(row.at_ms) <= LEGACY_VERSION_TTL_MS)
+            .map(|(id, row)| (*id, row.clone()))
+            .collect()
+    }
+
+    /// Stage 8d: the clarified versions for the release report — the fresh
+    /// rows that carry a version: node id → its `version` string.
+    pub fn legacy_versions(&self, now_ms: u64) -> std::collections::HashMap<u32, String> {
+        self.legacy_version_entries(now_ms)
+            .into_iter()
+            .filter_map(|(id, row)| row.version.map(|v| (id, v)))
             .collect()
     }
 
@@ -1145,15 +1197,16 @@ async fn state_handler(State(state): State<Arc<NodeState>>) -> Json<GossipMessag
 
 /// `GET /api/release/status` (stage 8c-1, auth'd): the full release status
 /// report — own block, `latest` and a row per configured node — straight from
-/// `NodeState`, no disk access. Stage 8d passes the clarified legacy versions
-/// instead of the empty map used here.
+/// `NodeState`, no disk access. Stage 8d: the third argument is the
+/// loop's clarified legacy versions (fresh rows only).
 async fn release_status(
     State(state): State<Arc<NodeState>>,
 ) -> Json<crate::release::ReleaseStatusReport> {
+    let now_ms = crate::checks::chrono_pseudo::Ts::now().unix_ms();
     Json(crate::release::release_report(
         &state,
-        crate::checks::chrono_pseudo::Ts::now().unix_ms(),
-        &std::collections::HashMap::new(),
+        now_ms,
+        &state.legacy_versions(now_ms),
     ))
 }
 
@@ -4438,5 +4491,41 @@ mod tests {
         assert!(report.nodes[0].is_self);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 8d: the report's legacy rows use the fresh clarified versions only —
+    /// an answer turns «legacy (<0.3.0)» into «0.2.0 (legacy)»; a failed
+    /// ask and an aged-out answer leave the generic text.
+    #[test]
+    fn legacy_versions_feed_the_report_rows() {
+        let state = test_state();
+        let mut cfg = state.cfg.write().unwrap();
+        for id in [2u32, 3, 4] {
+            cfg.nodes.push(crate::config::NodeEntry {
+                id,
+                name: format!("legacy-{id}"),
+                public_key: None,
+                address: Some(format!("127.0.0.1:{id}")),
+                ssh: None,
+            });
+        }
+        cfg.recompute_hash();
+        drop(cfg);
+        let now_ms = 1_000_000u64;
+        state.set_legacy_version(2, Some("0.2.0".into()), now_ms);
+        state.set_legacy_version(3, None, now_ms);
+        state.set_legacy_version(4, Some("0.2.1".into()), now_ms - LEGACY_VERSION_TTL_MS - 1);
+        let fresh = state.legacy_version_entries(now_ms);
+        assert_eq!(fresh.len(), 2, "the aged-out row is gone, the failed ask stays as a marker");
+        assert!(fresh[&3].version.is_none());
+        let versions = state.legacy_versions(now_ms);
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[&2], "0.2.0");
+        let report = crate::release::release_report(&state, now_ms, &versions);
+        let row = |id: u32| report.nodes.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(row(2).version, "0.2.0 (legacy)");
+        assert_eq!(row(3).version, "legacy (<0.3.0)");
+        assert_eq!(row(4).version, "legacy (<0.3.0)");
+        assert!(row(2).legacy && row(3).legacy && row(4).legacy);
     }
 }

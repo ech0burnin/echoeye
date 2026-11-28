@@ -626,7 +626,7 @@ async fn ui_state(State(web): State<Arc<WebUi>>) -> Response {
         docker: snap.docker,
         checks: masked_checks(&web.node),
         channels: mask_channels(snap.channels),
-        release: crate::release::release_report(&web.node, now_ms, &std::collections::HashMap::new()),
+        release: crate::release::release_report(&web.node, now_ms, &web.node.legacy_versions(now_ms)),
     })
 }
 

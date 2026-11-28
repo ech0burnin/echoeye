@@ -2684,6 +2684,10 @@ pub struct UpdateLoopOptions {
     /// Performs the restart of a unit; [`default_restart_runner`] in
     /// production, a recording/failing one in tests (decision (д)).
     pub restart: RestartRunner,
+    /// Stage 8d: whether a tick asks one legacy neighbour for its version
+    /// (`UpdateLoop::clarify_legacy_version`). `true` in production, `false`
+    /// in the tests — no network in a tick they did not sign up for.
+    pub legacy_probe: bool,
 }
 
 impl UpdateLoopOptions {
@@ -2696,6 +2700,7 @@ impl UpdateLoopOptions {
             peers,
             restart_env: RestartEnv::from_env(),
             restart: default_restart_runner(),
+            legacy_probe: true,
         }
     }
 }
@@ -2960,6 +2965,9 @@ pub struct UpdateLoop {
     soak_target: Option<semver::Version>,
     /// Source id → unix secs until which it is not asked.
     bad_sources: std::collections::HashMap<u32, u64>,
+    /// Stage 8d: the legacy node the last clarification asked — the next
+    /// ask starts from the next id above it (round-robin).
+    legacy_last: Option<u32>,
     /// Attempts used in the current download series (reset on every entry
     /// into `downloading`).
     attempts_used: usize,
@@ -3005,6 +3013,7 @@ impl UpdateLoop {
             soak: SoakTracker::default(),
             soak_target: None,
             bad_sources: std::collections::HashMap::new(),
+            legacy_last: None,
             attempts_used: 0,
             bad_count: 0,
             jitter_target: None,
@@ -3090,11 +3099,69 @@ impl UpdateLoop {
         }
     }
 
+    /// Stage 8d (DECISIONS §8): clarify ONE legacy neighbour per tick — the
+    /// node [`Self::pick_legacy_target`] chooses — by its `/api/health`, and
+    /// record the answer (`None` when it gave none: a backoff for the TTL).
+    /// Never fails a tick: any error is a `None` row.
+    async fn clarify_legacy_version(&mut self) {
+        let known: std::collections::HashSet<u32> = (self.opts.peers.as_ref())()
+            .iter()
+            .filter_map(|p| p.node.parse::<u32>().ok())
+            .collect();
+        let nodes: Vec<(u32, Option<String>)> = {
+            let cfg = self.state.cfg.read().unwrap();
+            cfg.nodes.iter().map(|n| (n.id, n.address.clone())).collect()
+        };
+        let now_ms = crate::checks::chrono_pseudo::Ts::now().unix_ms();
+        let cache = self.state.legacy_version_entries(now_ms);
+        let Some((id, addr)) =
+            Self::pick_legacy_target(&nodes, self.self_id, &known, &cache, self.legacy_last)
+        else {
+            return;
+        };
+        self.legacy_last = Some(id);
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(HEALTH_CALL_TIMEOUT_SECS),
+            self.client.health(&addr),
+        )
+        .await;
+        let version = match answer {
+            Ok(Ok(j)) => j.get("version").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            _ => None,
+        };
+        self.state.set_legacy_version(id, version, now_ms);
+    }
+
+    /// Stage 8d: the node the next clarification asks — HTTP-dialable (`address`
+    /// set; a NAT node with only an `ssh` dial stays «legacy (<0.3.0)»), not
+    /// this node, without a fresh `relstat` (`known`), not asked within the
+    /// TTL (`cache`, answer or failure alike): the first such id ABOVE `last`
+    /// (round-robin), wrapping to the smallest. `None` = nothing to ask.
+    pub fn pick_legacy_target(
+        nodes: &[(u32, Option<String>)],
+        self_id: u32,
+        known: &std::collections::HashSet<u32>,
+        cache: &std::collections::HashMap<u32, crate::transport::LegacyVersionEntry>,
+        last: Option<u32>,
+    ) -> Option<(u32, String)> {
+        let mut candidates: Vec<(u32, String)> = nodes
+            .iter()
+            .filter(|(id, _)| *id != self_id && !known.contains(id) && !cache.contains_key(id))
+            .filter_map(|(id, addr)| addr.clone().map(|a| (*id, a)))
+            .collect();
+        candidates.sort_by_key(|(id, _)| *id);
+        let from = last.map(|l| candidates.partition_point(|(id, _)| *id <= l)).unwrap_or(0);
+        candidates.get(from).or_else(|| candidates.first()).cloned()
+    }
+
     /// [`Self::tick_inner`] plus the release event of its outcome: the
     /// event is written after the whole tick, from the facts (the states
     /// before and after it), never inside the state machine; no `.await`
     /// while the recorder is locked.
     pub async fn tick(&mut self) -> Result<TickOutcome> {
+        if self.opts.legacy_probe {
+            self.clarify_legacy_version().await;
+        }
         let outcome = self.tick_inner().await?;
         let at_ms = crate::checks::chrono_pseudo::Ts::now().unix_ms();
         let mut recorder = self.state.events.lock().unwrap();
@@ -8215,6 +8282,7 @@ mod loop_tests {
             peers: Arc::new(move || peers.clone()),
             restart_env: RestartEnv::default(),
             restart: default_restart_runner(),
+            legacy_probe: false,
         };
         (dir, state, opts)
     }
@@ -9079,6 +9147,7 @@ mod loop_tests {
             peers: no_peers(),
             restart_env: RestartEnv::default(),
             restart: default_restart_runner(),
+            legacy_probe: false,
         };
         let update = UpdateLoop::new(state.clone(), opts);
         update.publish_relstat();
@@ -9306,6 +9375,122 @@ mod loop_tests {
         assert_eq!((hits(&a), hits(&b)), (0, 0), "nobody is asked");
         assert!(!staged_file(&dir).exists(), "nothing downloaded");
         cleanup(&[&dir, &a.dir, &b.dir]);
+    }
+
+    /// 8d: fake `/api/health` on 127.0.0.1:0 (the `gate_tests` pattern):
+    /// answers `code` with `body` verbatim. Returns `host:port`.
+    async fn spawn_fake_health(code: u16, body: &'static str) -> String {
+        let routes = axum::Router::new().route(
+            "/api/health",
+            axum::routing::get(move || async move {
+                (axum::http::StatusCode::from_u16(code).unwrap(), body)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        format!("127.0.0.1:{}", addr.port())
+    }
+
+    /// 8d: the next ask skips this node, nodes with a fresh `relstat`, NAT
+    /// nodes and the ones asked within the TTL; round-robin from `last`.
+    #[test]
+    fn pick_legacy_target_round_robin_over_dialable_unknown_nodes() {
+        let nodes = vec![
+            (1, Some("127.0.0.1:1".to_string())),
+            (2, Some("127.0.0.1:2".to_string())),
+            (3, None),
+            (4, Some("127.0.0.1:4".to_string())),
+            (5, Some("127.0.0.1:5".to_string())),
+            (6, Some("127.0.0.1:6".to_string())),
+        ];
+        let known: std::collections::HashSet<u32> = [4].into_iter().collect();
+        let cache: std::collections::HashMap<u32, crate::transport::LegacyVersionEntry> = [(
+            5,
+            crate::transport::LegacyVersionEntry { version: None, at_ms: 0 },
+        )]
+        .into_iter()
+        .collect();
+        let pick = |last: Option<u32>| {
+            UpdateLoop::pick_legacy_target(&nodes, 1, &known, &cache, last).map(|(id, _)| id)
+        };
+        assert_eq!(pick(None), Some(2), "1 = self, 3 = NAT, 4 = known, 5 = asked");
+        assert_eq!(pick(Some(2)), Some(6));
+        assert_eq!(pick(Some(6)), Some(2), "wraps to the smallest");
+        assert_eq!(pick(Some(5)), Some(6));
+    }
+
+    /// 8d: a tick asks at most ONE legacy node; the answer lands in the table
+    /// and the report («0.2.0 (legacy)»); a body without a version is a
+    /// `None` marker (no re-ask within the TTL); NAT and known nodes are
+    /// never asked.
+    #[tokio::test]
+    async fn loop_clarifies_one_legacy_node_per_tick() {
+        let ok = spawn_fake_health(200, r#"{"status":"ok","version":"0.2.0","node":"n2"}"#).await;
+        let no_version = spawn_fake_health(500, r#"{"status":"fail"}"#).await;
+        let dir = tmpdir("legacy-clarify");
+        let mut cfg = NetworkConfig::bootstrap(SECRET.into(), "legacy-clarify".into());
+        for (id, addr) in [(2u32, ok.as_str()), (4, no_version.as_str())] {
+            cfg.nodes.push(NodeEntry {
+                id,
+                name: format!("legacy-{id}"),
+                public_key: None,
+                address: Some(addr.to_string()),
+                ssh: None,
+            });
+        }
+        cfg.nodes.push(NodeEntry { id: 3, name: "nat".into(), public_key: None, address: None, ssh: None });
+        cfg.nodes.push(NodeEntry {
+            id: 5,
+            name: "known".into(),
+            public_key: None,
+            address: Some("127.0.0.1:9".to_string()),
+            ssh: None,
+        });
+        cfg.recompute_hash();
+        let state = Arc::new(NodeState::with_persist(cfg, dir.join("network.toml")));
+        let known = NodeReleaseStatus {
+            running: v("0.3.0"),
+            have: vec![],
+            mode: UpdateMode::Auto,
+            wave: 0,
+            attempt: None,
+            wait_reason: None,
+        };
+        // The report reads the daemon's relstat table, not the loop's peer
+        // source: seed node 5 the way gossip does.
+        state.apply_relstat(5, Some(&known));
+        let peers: Vec<PeerRelstat> = vec![PeerRelstat::new("5".to_string(), &known)];
+        let opts = UpdateLoopOptions {
+            tick_secs: 1,
+            jitter_max_secs: 0,
+            peers: Arc::new(move || peers.clone()),
+            restart_env: RestartEnv::default(),
+            restart: default_restart_runner(),
+            legacy_probe: true,
+        };
+        let mut update = UpdateLoop::new(state.clone(), opts);
+        let table = |state: &Arc<NodeState>| {
+            state.legacy_version_entries(crate::checks::chrono_pseudo::Ts::now().unix_ms())
+        };
+        update.tick().await.unwrap();
+        let after1 = table(&state);
+        assert_eq!(after1.len(), 1, "one node per tick: {after1:?}");
+        assert_eq!(after1[&2].version.as_deref(), Some("0.2.0"));
+        update.tick().await.unwrap();
+        let after2 = table(&state);
+        assert_eq!(after2.len(), 2, "the second legacy node on the second tick: {after2:?}");
+        assert_eq!(after2[&4].version, None, "no version in the body = a backoff marker");
+        update.tick().await.unwrap();
+        assert_eq!(table(&state).len(), 2, "nothing fresh to ask on the third tick");
+        let now_ms = crate::checks::chrono_pseudo::Ts::now().unix_ms();
+        let report = crate::release::release_report(&state, now_ms, &state.legacy_versions(now_ms));
+        let row = |id: u32| report.nodes.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(row(2).version, "0.2.0 (legacy)");
+        assert_eq!(row(3).version, "legacy (<0.3.0)");
+        assert_eq!(row(4).version, "legacy (<0.3.0)");
+        assert_eq!(row(5).running, Some(v("0.3.0")), "the known node is not legacy");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
