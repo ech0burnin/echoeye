@@ -522,6 +522,257 @@ pub fn ensure_free_space(dir: &Path, need: u64) -> Result<()> {
     Ok(())
 }
 
+// ---------- stage 5: install — current/previous links, precheck, prune ----------
+
+/// Name of the symlink in `releases/` that points at the directory of the
+/// installed release. Its target is RELATIVE — the version directory name,
+/// `0.3.0` — so the node directory survives being moved; the launcher
+/// resolves it with `readlink -f releases/current` (DECISIONS §5).
+pub const RELEASE_CURRENT_LINK: &str = "current";
+
+/// Symlink to the release installed before `current` — the rollback target
+/// (`readlink -f releases/previous`, DECISIONS §3 and §5). `switch_current`
+/// moves it to the former `current` BEFORE touching `current`.
+pub const RELEASE_PREVIOUS_LINK: &str = "previous";
+
+/// Release directories to keep: `current` + `previous` + one spare for a
+/// download in flight (DECISIONS §12: at most 3 on disk). `current`,
+/// `previous` and anything passed in `extra_protected` are never pruned,
+/// even when they alone exceed this number.
+pub const RELEASES_KEEP_DEFAULT: usize = 3;
+
+/// The version a `releases/<link>` symlink points at ([`RELEASE_CURRENT_LINK`],
+/// [`RELEASE_PREVIOUS_LINK`]). `Ok(None)` when there is no such link; `Err`
+/// when the link exists but is unusable — its target is not a version, or the
+/// version directory is gone (a dangling link: the launcher would exec
+/// nothing, so the caller must hear about it rather than see `None`).
+pub fn linked_version(dir: &Path, link: &str) -> Result<Option<semver::Version>> {
+    let path = dir.join(RELEASES_DIRNAME).join(link);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| format!("stat {}", path.display()));
+        }
+    }
+    let target = std::fs::read_link(&path)
+        .with_context(|| format!("readlink {}", path.display()))?;
+    let version = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| semver::Version::parse(n).ok())
+        .ok_or_else(|| {
+            anyhow!("release link {link} points to {}, not a version", target.display())
+        })?;
+    if !release_version_dir(dir, &version.to_string())?.is_dir() {
+        bail!("release link {link} is dangling: releases/{version} is missing");
+    }
+    Ok(Some(version))
+}
+
+/// The installed release — the version [`RELEASE_CURRENT_LINK`] points at.
+pub fn current_version(dir: &Path) -> Result<Option<semver::Version>> {
+    linked_version(dir, RELEASE_CURRENT_LINK)
+}
+
+/// The rollback target — the version [`RELEASE_PREVIOUS_LINK`] points at.
+pub fn previous_version(dir: &Path) -> Result<Option<semver::Version>> {
+    linked_version(dir, RELEASE_PREVIOUS_LINK)
+}
+
+/// Every `releases/<semver>/` on disk, newest first. Only directories whose
+/// name is strict semver count: the `current`/`previous` links, `.attempt` /
+/// `.pending` markers, stray `*.part` files and anything else are skipped
+/// silently — they are not releases, and [`prune_releases`] must never
+/// touch them. No `releases/` directory → empty.
+pub fn release_dirs(dir: &Path) -> Result<Vec<semver::Version>> {
+    let releases = dir.join(RELEASES_DIRNAME);
+    let entries = match std::fs::read_dir(&releases) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", releases.display())),
+    };
+    let mut versions = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read {}", releases.display()))?;
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Ok(version) = semver::Version::parse(name) {
+            versions.push(version);
+        }
+    }
+    versions.sort_by(|a, b| b.cmp(a));
+    Ok(versions)
+}
+
+/// Atomically point `releases/<link>` at `target`: a temporary symlink is
+/// created next to it and renamed over the name — `rename(2)` swaps the
+/// link in one step, so a reader (the launcher's `readlink -f`) never sees
+/// a missing link, only the old or the new target. A leftover temp from a
+/// crashed run is removed first.
+fn replace_symlink(releases: &Path, link: &str, target: &str) -> Result<()> {
+    let tmp = releases.join(format!(".{link}.tmp-{}", std::process::id()));
+    let dest = releases.join(link);
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(target, &tmp)
+        .with_context(|| format!("symlink {} -> {target}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| {
+            format!("rename {} over {}", tmp.display(), dest.display())
+        });
+    }
+    Ok(())
+}
+
+/// Make `releases/<version>/` the installed release: `previous` first goes
+/// to the former `current`, then `current` goes to `version` (DECISIONS §3).
+/// The order is the safety property — between the two renames a rollback
+/// still finds the release that was running a moment ago under `previous`,
+/// and `current` is never absent. Same version again → no-op (`previous` is
+/// left alone). A release missing from disk → `Err` before anything is
+/// touched; a broken `current` link → its error, likewise untouched.
+/// Deliberately unaware of downgrade rules: rollback IS this call with the
+/// `previous` version — [`precheck_install`] is where semver is enforced.
+pub fn switch_current(dir: &Path, version: &semver::Version) -> Result<()> {
+    let vdir = release_version_dir(dir, &version.to_string())?;
+    if !vdir.is_dir() {
+        bail!("release {version} is not on disk: {}", vdir.display());
+    }
+    let cur = current_version(dir)?;
+    if cur.as_ref() == Some(version) {
+        return Ok(());
+    }
+    let releases = dir.join(RELEASES_DIRNAME);
+    if let Some(old) = &cur {
+        replace_symlink(&releases, RELEASE_PREVIOUS_LINK, &old.to_string())?;
+    }
+    replace_symlink(&releases, RELEASE_CURRENT_LINK, &version.to_string())
+}
+
+/// A staged release that passed [`precheck_install`]: the verified manifest
+/// and the checked binary on disk — all `switch_current` needs to install.
+#[derive(Debug, Clone)]
+pub struct StagedRelease {
+    /// Signature-verified manifest, parsed from the announce's payload.
+    pub manifest: ReleaseManifest,
+    /// `<dir>/releases/<version>/<file>`: exists, regular, exactly `size`
+    /// bytes, SHA-256 as promised, executable.
+    pub path: PathBuf,
+}
+
+/// The third verify point (DECISIONS §2): the full gate run right before
+/// [`switch_current`], over the announce that justified the download and
+/// the file it produced. Fail-closed and read-only — writes nothing, ever:
+///   1. signature over the raw payload + manifest schema ([`verify_manifest`]);
+///   2. no downgrade: the target must be strictly newer than `running`;
+///   3. an artifact for THIS platform;
+///   4. `running >= min_runner` of that artifact;
+///   5. the file is there, regular and exactly `size` bytes;
+///   6. its SHA-256 is `sha256` (compared lower-case, streamed in 64 KiB);
+///   7. it carries an execute bit (the launcher execs it as is).
+pub fn precheck_install(
+    dir: &Path,
+    running: &semver::Version,
+    ann: &ReleaseAnnounce,
+    pubkey: Option<&VerifyingKey>,
+) -> Result<StagedRelease> {
+    use std::io::Read;
+
+    let manifest = verify_manifest(&ann.payload, &ann.sig, pubkey)?;
+    let target = semver::Version::parse(&manifest.version).context("bad manifest version")?;
+    ensure!(
+        target > *running,
+        "downgrade refused: running {running}, target {target}"
+    );
+    let artifact = manifest.platform_artifact()?;
+    let min = semver::Version::parse(&artifact.min_runner).context("bad min_runner")?;
+    ensure!(
+        *running >= min,
+        "node too old for {target}: need {}, running {running}",
+        artifact.min_runner
+    );
+    let path = release_version_dir(dir, &target.to_string())?.join(&artifact.file);
+    let meta = std::fs::metadata(&path).with_context(|| {
+        format!("release {target} is not staged: {} is missing", path.display())
+    })?;
+    ensure!(
+        meta.is_file() && meta.len() == artifact.size,
+        "release {target} is staged with wrong size: got {}, expected {}",
+        meta.len(),
+        artifact.size
+    );
+    let mut file =
+        std::fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hex::encode(hasher.finalize());
+    ensure!(
+        actual == artifact.sha256.to_lowercase(),
+        "release {target} is staged with wrong sha256"
+    );
+    let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+    ensure!(mode & 0o111 != 0, "release {target} is not executable");
+    Ok(StagedRelease { manifest, path })
+}
+
+/// Drop old release directories so that at most `keep` remain in total
+/// (DECISIONS §12: `current` + `previous` + [`RELEASES_KEEP_DEFAULT`]).
+/// Never touched, whatever `keep` says: the versions `current` and
+/// `previous` point at, every version in `extra_protected`, and everything
+/// under `releases/` that is not a `releases/<semver>/` directory —
+/// markers, `*.part`, stray files ([`release_dirs`] never lists them).
+/// Oldest unprotected first; returns what was removed, oldest first.
+/// `keep = 0` removes every unprotected directory.
+pub fn prune_releases(
+    dir: &Path,
+    keep: usize,
+    extra_protected: &[semver::Version],
+) -> Result<Vec<semver::Version>> {
+    let all = release_dirs(dir)?;
+    let protected: Vec<semver::Version> = current_version(dir)?
+        .into_iter()
+        .chain(previous_version(dir)?)
+        .chain(extra_protected.iter().cloned())
+        .collect();
+    // Newest first, so `pop` takes the oldest.
+    let mut unprotected: Vec<semver::Version> = all
+        .iter()
+        .filter(|v| !protected.contains(*v))
+        .cloned()
+        .collect();
+    let mut remaining = all.len();
+    let mut removed = Vec::new();
+    while remaining > keep {
+        let Some(old) = unprotected.pop() else {
+            break;
+        };
+        let path = release_version_dir(dir, &old.to_string())?;
+        std::fs::remove_dir_all(&path)
+            .with_context(|| format!("remove {}", path.display()))?;
+        remaining -= 1;
+        removed.push(old);
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1107,6 +1358,373 @@ mod tests {
         assert!(err.contains("have ") && err.contains("need "), "{err}");
         // Missing dir: Err (statvfs), never a panic.
         assert!(ensure_free_space(&dir.join("nope"), 1).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- stage 5: current/previous links, precheck, prune ----------
+
+    /// `dir/releases/<v>/echoeye` with the given body, mode 0755 — what
+    /// `fetch_release_bin` leaves behind. Returns (version, size, sha256 hex).
+    fn staged_file(dir: &Path, v: &str, body: &[u8]) -> (semver::Version, u64, String) {
+        let file = dir.join(RELEASES_DIRNAME).join(v).join(RELEASE_BIN_DEFAULT);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, body).unwrap();
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        (
+            semver::Version::parse(v).unwrap(),
+            body.len() as u64,
+            hex::encode(Sha256::digest(body)),
+        )
+    }
+
+    /// One artifact for THIS target, file `echoeye`, with the given size /
+    /// hash / min_runner. `key_id` is filled in by [`signed_manifest`].
+    fn manifest_for(v: &str, size: u64, sha256: &str, min_runner: &str) -> ReleaseManifest {
+        ReleaseManifest {
+            format: MANIFEST_FORMAT,
+            version: v.into(),
+            released_at: "2026-11-28T02:10:00Z".into(),
+            key_id: String::new(),
+            artifacts: vec![PlatformArtifact {
+                target: current_target(),
+                file: RELEASE_BIN_DEFAULT.into(),
+                size,
+                sha256: sha256.into(),
+                min_runner: min_runner.into(),
+            }],
+        }
+    }
+
+    /// `m` with `key_id` set to the key's, signed with that key: the
+    /// manifest exactly as signed, and its envelope.
+    fn signed_manifest(
+        m: &ReleaseManifest,
+        key: &SigningKey,
+    ) -> (ReleaseManifest, ReleaseAnnounce) {
+        let mut m = m.clone();
+        m.key_id = key_id(&key.verifying_key());
+        let ann = sign_manifest(&m, key).unwrap();
+        (m, ann)
+    }
+
+    fn release_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("em-release-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Target of `releases/<link>` (the link must exist).
+    fn link_target(dir: &Path, link: &str) -> PathBuf {
+        std::fs::read_link(dir.join(RELEASES_DIRNAME).join(link)).unwrap()
+    }
+
+    #[test]
+    fn linked_version_reads_current_and_previous_or_none() {
+        let dir = release_test_dir("linked");
+
+        // No links: neither without releases/, nor with an empty one.
+        assert!(current_version(&dir).unwrap().is_none());
+        assert!(previous_version(&dir).unwrap().is_none());
+        std::fs::create_dir_all(dir.join(RELEASES_DIRNAME)).unwrap();
+        assert!(current_version(&dir).unwrap().is_none());
+
+        // An install makes the link: relative target = version dir name.
+        let (v030, _, _) = staged_file(&dir, "0.3.0", b"bin");
+        switch_current(&dir, &v030).unwrap();
+        assert_eq!(current_version(&dir).unwrap(), Some(v030.clone()));
+        assert!(previous_version(&dir).unwrap().is_none());
+        assert_eq!(link_target(&dir, RELEASE_CURRENT_LINK), PathBuf::from("0.3.0"));
+
+        // An absolute target (what the launcher's `ln -sfn "$(readlink -f ..)"`
+        // writes) reads as the same version.
+        let cur = dir.join(RELEASES_DIRNAME).join(RELEASE_CURRENT_LINK);
+        std::fs::remove_file(&cur).unwrap();
+        std::os::unix::fs::symlink(dir.join(RELEASES_DIRNAME).join("0.3.0"), &cur).unwrap();
+        assert_eq!(current_version(&dir).unwrap(), Some(v030.clone()));
+
+        // A link to a version that is not on disk is an error, not None.
+        std::fs::remove_file(&cur).unwrap();
+        std::os::unix::fs::symlink("9.9.9", &cur).unwrap();
+        let err = current_version(&dir).unwrap_err().to_string();
+        assert!(err.contains("dangling") && err.contains("9.9.9"), "{err}");
+
+        // So is a link whose target is not a version at all.
+        std::os::unix::fs::symlink(
+            "not-a-version",
+            dir.join(RELEASES_DIRNAME).join(RELEASE_PREVIOUS_LINK),
+        )
+        .unwrap();
+        let err = previous_version(&dir).unwrap_err().to_string();
+        assert!(err.contains("not a version"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_current_is_idempotent_and_keeps_previous() {
+        let dir = release_test_dir("switch");
+        let (v030, _, _) = staged_file(&dir, "0.3.0", b"0.3.0");
+        let (v031, _, _) = staged_file(&dir, "0.3.1", b"0.3.1");
+
+        // First install: current -> 0.3.0, nothing to roll back to yet.
+        switch_current(&dir, &v030).unwrap();
+        assert_eq!(current_version(&dir).unwrap(), Some(v030.clone()));
+        assert!(previous_version(&dir).unwrap().is_none());
+
+        // Same version again: a no-op — previous is NOT pointed at itself.
+        switch_current(&dir, &v030).unwrap();
+        assert_eq!(current_version(&dir).unwrap(), Some(v030.clone()));
+        assert!(previous_version(&dir).unwrap().is_none());
+
+        // Newer release: previous <- former current, current <- new.
+        switch_current(&dir, &v031).unwrap();
+        assert_eq!(current_version(&dir).unwrap(), Some(v031.clone()));
+        assert_eq!(previous_version(&dir).unwrap(), Some(v030.clone()));
+        assert_eq!(link_target(&dir, RELEASE_CURRENT_LINK), PathBuf::from("0.3.1"));
+        assert_eq!(link_target(&dir, RELEASE_PREVIOUS_LINK), PathBuf::from("0.3.0"));
+
+        // The swap leaves no temporary link behind.
+        let leftovers: Vec<String> = std::fs::read_dir(dir.join(RELEASES_DIRNAME))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        // Rollback is the same call with the previous version: links swap.
+        switch_current(&dir, &v030).unwrap();
+        assert_eq!(current_version(&dir).unwrap(), Some(v030.clone()));
+        assert_eq!(previous_version(&dir).unwrap(), Some(v031.clone()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_current_refuses_missing_release_and_leaves_links_alone() {
+        let dir = release_test_dir("switch-missing");
+        let (v030, _, _) = staged_file(&dir, "0.3.0", b"0.3.0");
+        let (v031, _, _) = staged_file(&dir, "0.3.1", b"0.3.1");
+        switch_current(&dir, &v030).unwrap();
+        switch_current(&dir, &v031).unwrap();
+
+        // Not on disk: Err naming the release, links exactly as they were.
+        let v040 = semver::Version::parse("0.4.0").unwrap();
+        let err = switch_current(&dir, &v040).unwrap_err().to_string();
+        assert!(err.contains("not on disk") && err.contains("0.4.0"), "{err}");
+        assert_eq!(current_version(&dir).unwrap(), Some(v031.clone()));
+        assert_eq!(previous_version(&dir).unwrap(), Some(v030.clone()));
+        assert_eq!(link_target(&dir, RELEASE_CURRENT_LINK), PathBuf::from("0.3.1"));
+        assert_eq!(link_target(&dir, RELEASE_PREVIOUS_LINK), PathBuf::from("0.3.0"));
+
+        // A broken current link is reported before anything is touched.
+        let cur = dir.join(RELEASES_DIRNAME).join(RELEASE_CURRENT_LINK);
+        std::fs::remove_file(&cur).unwrap();
+        std::os::unix::fs::symlink("9.9.9", &cur).unwrap();
+        let err = switch_current(&dir, &v030).unwrap_err().to_string();
+        assert!(err.contains("dangling"), "{err}");
+        assert_eq!(link_target(&dir, RELEASE_CURRENT_LINK), PathBuf::from("9.9.9"));
+        assert_eq!(link_target(&dir, RELEASE_PREVIOUS_LINK), PathBuf::from("0.3.0"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn precheck_install_accepts_a_verified_staged_release() {
+        let dir = release_test_dir("precheck-ok");
+        // 200 KiB: more than three 64 KiB reads, so the streamed hash is
+        // actually chunked.
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 256) as u8).collect();
+        let (_, size, sha) = staged_file(&dir, "0.3.0", &body);
+        let key = test_signing_key();
+        // min_runner == running: the boundary is inclusive.
+        let (m, ann) = signed_manifest(&manifest_for("0.3.0", size, &sha, "0.2.1"), &key);
+        let running = semver::Version::parse("0.2.1").unwrap();
+
+        let staged = precheck_install(&dir, &running, &ann, Some(&key.verifying_key())).unwrap();
+        assert_eq!(staged.manifest, m);
+        assert_eq!(staged.path, dir.join(RELEASES_DIRNAME).join("0.3.0").join(RELEASE_BIN_DEFAULT));
+        // A check, not an install: no link was created.
+        assert!(!dir.join(RELEASES_DIRNAME).join(RELEASE_CURRENT_LINK).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn precheck_install_refuses_bad_signature_and_downgrade() {
+        let dir = release_test_dir("precheck-sign");
+        let body: Vec<u8> = (0..1_000u32).map(|i| (i % 256) as u8).collect();
+        let (_, size, sha) = staged_file(&dir, "0.3.0", &body);
+        let key = test_signing_key();
+        let (_, ann) = signed_manifest(&manifest_for("0.3.0", size, &sha, "0.2.1"), &key);
+        let running = semver::Version::parse("0.2.1").unwrap();
+
+        // Baseline: the signing key's pubkey accepts it.
+        precheck_install(&dir, &running, &ann, Some(&key.verifying_key())).unwrap();
+
+        // Signed by somebody else: another key's pubkey rejects it.
+        let stranger = test_signing_key();
+        let err = precheck_install(&dir, &running, &ann, Some(&stranger.verifying_key()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("signature"), "{err}");
+
+        // No key at all: fail-closed.
+        let err = precheck_install(&dir, &running, &ann, None).unwrap_err().to_string();
+        assert!(err.contains("no release key"), "{err}");
+
+        // Downgrade: a properly signed 0.2.0 while running 0.3.0 — and the
+        // running version itself — refused before the file is even looked at.
+        let running_new = semver::Version::parse("0.3.0").unwrap();
+        let (_, ann_old) = signed_manifest(&manifest_for("0.2.0", size, &sha, "0.2.0"), &key);
+        let err = precheck_install(&dir, &running_new, &ann_old, Some(&key.verifying_key()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("downgrade") && err.contains("0.2.0"), "{err}");
+        let err = precheck_install(&dir, &running_new, &ann, Some(&key.verifying_key()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("downgrade"), "{err}");
+        assert!(!dir.join(RELEASES_DIRNAME).join(RELEASE_CURRENT_LINK).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn precheck_install_refuses_wrong_size_hash_and_old_node() {
+        let dir = release_test_dir("precheck-bad");
+        let body: Vec<u8> = (0..1_000u32).map(|i| (i % 256) as u8).collect();
+        let (_, size, sha) = staged_file(&dir, "0.3.0", &body);
+        let key = test_signing_key();
+        let pubkey = key.verifying_key();
+        let running = semver::Version::parse("0.2.1").unwrap();
+        let check = |m: &ReleaseManifest| {
+            let (_, ann) = signed_manifest(m, &key);
+            precheck_install(&dir, &running, &ann, Some(&pubkey))
+                .unwrap_err()
+                .to_string()
+        };
+
+        // The staged file carries one byte more than the manifest promises.
+        let mut extra = body.clone();
+        extra.push(b'x');
+        staged_file(&dir, "0.3.0", &extra);
+        let err = check(&manifest_for("0.3.0", size, &sha, "0.2.1"));
+        assert!(err.contains("wrong size") && err.contains("expected 1000"), "{err}");
+
+        // Right size, different bytes.
+        let mut other = body.clone();
+        other[0] ^= 0xff;
+        staged_file(&dir, "0.3.0", &other);
+        let err = check(&manifest_for("0.3.0", size, &sha, "0.2.1"));
+        assert!(err.contains("wrong sha256"), "{err}");
+
+        // Node too old for the artifact's min_runner.
+        let err = check(&manifest_for("0.3.0", size, &sha, "0.3.0"));
+        assert!(err.contains("too old") && err.contains("0.3.0"), "{err}");
+
+        // Nothing staged for that version at all.
+        let err = check(&manifest_for("0.5.0", size, &sha, "0.2.1"));
+        assert!(err.contains("not staged") && err.contains("0.5.0"), "{err}");
+        assert!(!dir.join(RELEASES_DIRNAME).join("0.5.0").exists());
+
+        // Staged without the execute bit.
+        staged_file(&dir, "0.3.0", &body);
+        let file = dir.join(RELEASES_DIRNAME).join("0.3.0").join(RELEASE_BIN_DEFAULT);
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .unwrap();
+        let err = check(&manifest_for("0.3.0", size, &sha, "0.2.1"));
+        assert!(err.contains("not executable"), "{err}");
+
+        // The refusals repaired nothing: same bytes, same mode, no link.
+        assert_eq!(std::fs::read(&file).unwrap(), body);
+        let perms = std::fs::metadata(&file).unwrap().permissions();
+        let mode = std::os::unix::fs::PermissionsExt::mode(&perms);
+        assert_eq!(mode & 0o777, 0o644);
+        assert!(!dir.join(RELEASES_DIRNAME).join(RELEASE_CURRENT_LINK).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_releases_keeps_current_previous_and_limit() {
+        let dir = release_test_dir("prune");
+        let vs: Vec<semver::Version> = ["0.3.0", "0.3.1", "0.3.2", "0.3.3", "0.3.4"]
+            .into_iter()
+            .map(|v| staged_file(&dir, v, b"bin").0)
+            .collect();
+        // current = 0.3.4, previous = 0.3.3.
+        switch_current(&dir, &vs[3]).unwrap();
+        switch_current(&dir, &vs[4]).unwrap();
+        let releases = dir.join(RELEASES_DIRNAME);
+        // The daemon's/launcher's markers, a stray .part and a plain file
+        // with a version for a name: none of them is a release directory.
+        std::fs::write(releases.join(".attempt"), "1").unwrap();
+        std::fs::write(releases.join(".pending"), "0.3.4").unwrap();
+        std::fs::write(releases.join("echoeye.part"), b"").unwrap();
+        std::fs::write(releases.join("0.3.5"), b"a file, not a release").unwrap();
+        std::fs::create_dir_all(releases.join("not-a-version")).unwrap();
+
+        // Five directories, keep 3: the two oldest go, the spare stays.
+        let removed = prune_releases(&dir, RELEASES_KEEP_DEFAULT, &[]).unwrap();
+        assert_eq!(removed, vec![vs[0].clone(), vs[1].clone()]);
+        assert_eq!(
+            release_dirs(&dir).unwrap(),
+            vec![vs[4].clone(), vs[3].clone(), vs[2].clone()]
+        );
+        assert!(!releases.join("0.3.0").exists() && !releases.join("0.3.1").exists());
+        assert!(releases.join("0.3.2").is_dir());
+        assert_eq!(current_version(&dir).unwrap(), Some(vs[4].clone()));
+        assert_eq!(previous_version(&dir).unwrap(), Some(vs[3].clone()));
+        assert_eq!(std::fs::read_to_string(releases.join(".attempt")).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(releases.join(".pending")).unwrap(), "0.3.4");
+        assert!(releases.join("echoeye.part").is_file());
+        assert!(releases.join("0.3.5").is_file());
+        assert!(releases.join("not-a-version").is_dir());
+
+        // Within the limit already: nothing to do.
+        assert!(prune_releases(&dir, RELEASES_KEEP_DEFAULT, &[]).unwrap().is_empty());
+        assert_eq!(release_dirs(&dir).unwrap().len(), 3);
+
+        // keep = 0: the unprotected spare goes; the two links stay whatever.
+        let removed = prune_releases(&dir, 0, &[]).unwrap();
+        assert_eq!(removed, vec![vs[2].clone()]);
+        assert_eq!(release_dirs(&dir).unwrap(), vec![vs[4].clone(), vs[3].clone()]);
+        assert_eq!(current_version(&dir).unwrap(), Some(vs[4].clone()));
+        assert_eq!(previous_version(&dir).unwrap(), Some(vs[3].clone()));
+        assert!(prune_releases(&dir, 0, &[]).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_releases_never_touches_protected_even_over_limit() {
+        let dir = release_test_dir("prune-protected");
+        let vs: Vec<semver::Version> = ["0.3.0", "0.3.1", "0.3.2"]
+            .into_iter()
+            .map(|v| staged_file(&dir, v, b"bin").0)
+            .collect();
+        // current = 0.3.2, previous = 0.3.1.
+        switch_current(&dir, &vs[1]).unwrap();
+        switch_current(&dir, &vs[2]).unwrap();
+
+        // Three directories, limit one — and all three protected: nothing goes.
+        assert!(prune_releases(&dir, 1, &[vs[0].clone()]).unwrap().is_empty());
+        assert_eq!(
+            release_dirs(&dir).unwrap(),
+            vec![vs[2].clone(), vs[1].clone(), vs[0].clone()]
+        );
+
+        // Without the extra protection the oldest is the one to go — and
+        // only it, the limit notwithstanding.
+        let removed = prune_releases(&dir, 1, &[]).unwrap();
+        assert_eq!(removed, vec![vs[0].clone()]);
+        assert_eq!(release_dirs(&dir).unwrap(), vec![vs[2].clone(), vs[1].clone()]);
+        assert!(!dir.join(RELEASES_DIRNAME).join("0.3.0").exists());
+        assert_eq!(current_version(&dir).unwrap(), Some(vs[2].clone()));
+        assert_eq!(previous_version(&dir).unwrap(), Some(vs[1].clone()));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
