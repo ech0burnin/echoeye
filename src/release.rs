@@ -1697,6 +1697,301 @@ pub fn wave_gate(input: &WaveGateInput, soak: &mut SoakTracker) -> WaveVerdict {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Stage 6b-1: file I/O of the update state machine (DECISIONS §3, §5).
+// Sync `std::fs` only; the async restart of the unit is stage 6b-2.
+// Who writes what: `update-state.json` and `releases/.pending` — the daemon
+// only (tmp + rename); `releases/.attempt` — the launcher only, here it is
+// read and deleted, never written.
+// ---------------------------------------------------------------------------
+
+/// `<dir>/update-state.json` — the persisted document of the update state
+/// machine.
+pub const UPDATE_STATE_FILENAME: &str = "update-state.json";
+/// `releases/.pending` — candidate marker, one line: `<target>`.
+pub const RELEASE_PENDING_MARKER: &str = ".pending";
+/// `releases/.attempt` — candidate start counter (an integer), written by
+/// the launcher only.
+pub const RELEASE_ATTEMPT_MARKER: &str = ".attempt";
+
+/// Write `text` to `path` atomically (like [`save_release_cache`]): the
+/// whole content goes to `<path>.tmp` first, then `rename(2)` swaps it in,
+/// so a reader never sees a half-written file and a crash leaves at most a
+/// stale `.tmp`. The temp name is built as a string, not with
+/// `with_extension`: for a dot-name such as `.pending` that would yield a
+/// different name in the same directory rather than `<path>.tmp`.
+fn write_text_atomic(path: &Path, text: &str) -> Result<()> {
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))?;
+    Ok(())
+}
+
+/// Read a small text file; `Ok(None)` when it does not exist. Any other
+/// error is the caller's.
+fn read_text_optional(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// Delete a file; a missing file is not an error.
+fn remove_file_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
+    }
+}
+
+/// Path of `<dir>/update-state.json`.
+pub fn update_state_path(dir: &Path) -> PathBuf {
+    dir.join(UPDATE_STATE_FILENAME)
+}
+
+/// Path of `<dir>/releases/.pending`.
+pub fn pending_marker_path(dir: &Path) -> PathBuf {
+    dir.join(RELEASES_DIRNAME).join(RELEASE_PENDING_MARKER)
+}
+
+/// Path of `<dir>/releases/.attempt`.
+pub fn attempt_marker_path(dir: &Path) -> PathBuf {
+    dir.join(RELEASES_DIRNAME).join(RELEASE_ATTEMPT_MARKER)
+}
+
+/// Read `<dir>/update-state.json`. No file → a fresh `Idle` document with
+/// `updated_at = 0` (nothing was written yet, so "never" is the honest
+/// time). Unreadable or malformed → `Err` naming the path: the daemon must
+/// not run on a guessed state.
+pub fn load_update_state(dir: &Path) -> Result<UpdateState> {
+    let path = update_state_path(dir);
+    let Some(text) = read_text_optional(&path)? else {
+        return Ok(UpdateState::new(0));
+    };
+    serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
+}
+
+/// Persist `state` to `<dir>/update-state.json` — pretty JSON, tmp + rename.
+pub fn save_update_state(dir: &Path, state: &UpdateState) -> Result<()> {
+    let json = serde_json::to_string_pretty(state).context("serialise update state")?;
+    write_text_atomic(&update_state_path(dir), &json)
+}
+
+/// Write `releases/.pending`: one line, `<target>` and `\n`. The daemon does
+/// this in the same step as `pending` in `update-state.json` (DECISIONS §5);
+/// the launcher reads it on every start, so it is plain text, not JSON.
+pub fn write_pending_marker(dir: &Path, target: &semver::Version) -> Result<()> {
+    write_text_atomic(&pending_marker_path(dir), &format!("{target}\n"))
+}
+
+/// Read `releases/.pending`. No file → `Ok(None)`; anything but one semver
+/// line → `Err` — a candidate must never be guessed.
+pub fn read_pending_marker(dir: &Path) -> Result<Option<semver::Version>> {
+    let path = pending_marker_path(dir);
+    let Some(text) = read_text_optional(&path)? else {
+        return Ok(None);
+    };
+    let line = text.trim();
+    semver::Version::parse(line)
+        .map(Some)
+        .with_context(|| format!("parse {} {:?} as semver", path.display(), line))
+}
+
+/// Remove `releases/.pending`; a missing file is not an error.
+pub fn clear_pending_marker(dir: &Path) -> Result<()> {
+    remove_file_if_exists(&pending_marker_path(dir))
+}
+
+/// Read `releases/.attempt` — the launcher's start counter (DECISIONS §5).
+/// No file → `0`; anything but an integer (after trim) → `Err`.
+pub fn read_attempt(dir: &Path) -> Result<u32> {
+    let path = attempt_marker_path(dir);
+    let Some(text) = read_text_optional(&path)? else {
+        return Ok(0);
+    };
+    let line = text.trim();
+    line.parse::<u32>()
+        .with_context(|| format!("parse {} {:?} as u32", path.display(), line))
+}
+
+/// Remove `releases/.attempt`; a missing file is not an error. The daemon
+/// does this when it enters `pending` (a new candidate) and when it clears
+/// `pending`.
+pub fn clear_attempt_marker(dir: &Path) -> Result<()> {
+    remove_file_if_exists(&attempt_marker_path(dir))
+}
+
+/// How this process may be restarted. The only evidence of running under
+/// systemd --user is the `EM_UNIT_NAME` environment variable
+/// (DECISIONS §5, «Признак systemd — только EM_UNIT_NAME»); without it the
+/// daemon never restarts itself — safe default.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RestartEnv {
+    /// The systemd --user unit to restart, from `EM_UNIT_NAME`.
+    pub unit_name: Option<String>,
+}
+
+impl RestartEnv {
+    /// From a unit name; `None`, empty or whitespace-only → `None`.
+    pub fn from_opt(unit_name: Option<String>) -> RestartEnv {
+        RestartEnv {
+            unit_name: unit_name.filter(|unit| !unit.trim().is_empty()),
+        }
+    }
+
+    /// From the process environment (`EM_UNIT_NAME`).
+    pub fn from_env() -> RestartEnv {
+        RestartEnv::from_opt(std::env::var("EM_UNIT_NAME").ok())
+    }
+
+    /// Whether a restart can be requested automatically.
+    pub fn is_auto(&self) -> bool {
+        self.unit_name.is_some()
+    }
+
+    /// What to do with the process after `current` has been switched;
+    /// `done` names the switch for the manual case.
+    fn action(&self, done: &str) -> RestartAction {
+        match &self.unit_name {
+            Some(unit) => RestartAction::Requested { unit: unit.clone() },
+            None => RestartAction::Manual {
+                command: format!("{done} (EM_UNIT_NAME не задан)"),
+            },
+        }
+    }
+}
+
+/// What the caller must do with the process once an effect function has
+/// switched `current`. The effects never restart or exit themselves: the
+/// `systemctl --user restart` call is stage 6b-2, the non-zero exit is
+/// the update loop's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestartAction {
+    /// Restart this systemd --user unit.
+    Requested { unit: String },
+    /// No unit name: the operator restarts (or the caller exits non-zero);
+    /// the text says what was switched.
+    Manual { command: String },
+}
+
+/// Outcome of [`effects_healthy`]: the prune after a passed gate is
+/// best-effort.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthyEffects {
+    /// Releases removed by the prune, oldest first.
+    pub pruned: Vec<semver::Version>,
+    /// Why the prune did not happen; `None` when it ran.
+    pub prune_error: Option<String>,
+}
+
+/// File and process effects of the transition into `Pending` (DECISIONS §3,
+/// row `staged` → `pending`); `next` is what [`update_step`] returned.
+/// Precheck: the state is `Pending`, `pending` is set and
+/// `releases/<pending.version>/` is on disk — otherwise `Err` with the disk
+/// untouched. Then, in the crash-safe order: write the state → delete
+/// `.attempt` → write `.pending` → [`switch_current`] to the candidate.
+/// A crash before the switch restarts the OLD binary with a live marker,
+/// which on start yields `rolled-back` + `blocked` — safe; the reverse
+/// order would run the NEW binary with no gate. The restart itself is
+/// returned, not performed.
+pub fn effects_enter_pending(
+    dir: &Path,
+    next: &UpdateState,
+    env: &RestartEnv,
+) -> Result<RestartAction> {
+    ensure!(
+        next.state == ReleaseState::Pending,
+        "enter pending: state is {:?}, not Pending",
+        next.state
+    );
+    let Some(pending) = next.pending.as_ref() else {
+        bail!("enter pending: state is Pending but pending is unset");
+    };
+    let target = &pending.version;
+    let vdir = release_version_dir(dir, &target.to_string())?;
+    ensure!(
+        vdir.is_dir(),
+        "enter pending: release {target} is not on disk: {}",
+        vdir.display()
+    );
+
+    save_update_state(dir, next).context("enter pending: save state")?;
+    clear_attempt_marker(dir).context("enter pending: clear .attempt")?;
+    write_pending_marker(dir, target).context("enter pending: write .pending")?;
+    switch_current(dir, target).context("enter pending: switch current")?;
+    Ok(env.action(&format!(
+        "рестарт руками: current переведён на {target}"
+    )))
+}
+
+/// File effects of the transition into `Healthy` (gate passed): write the
+/// state → delete `.pending` → delete `.attempt` → [`prune_releases`] down
+/// to [`RELEASES_KEEP_DEFAULT`], best-effort. A prune failure never fails
+/// the transition — `pending` is already cleared and the node runs the new
+/// version: the error goes to [`HealthyEffects::prune_error`] and `pruned`
+/// is empty. No restart: the running process IS the new version.
+pub fn effects_healthy(dir: &Path, next: &UpdateState) -> Result<HealthyEffects> {
+    ensure!(
+        next.state == ReleaseState::Healthy,
+        "healthy: state is {:?}, not Healthy",
+        next.state
+    );
+    save_update_state(dir, next).context("healthy: save state")?;
+    clear_pending_marker(dir).context("healthy: clear .pending")?;
+    clear_attempt_marker(dir).context("healthy: clear .attempt")?;
+    match prune_releases(dir, RELEASES_KEEP_DEFAULT, &[]) {
+        Ok(pruned) => Ok(HealthyEffects {
+            pruned,
+            prune_error: None,
+        }),
+        Err(e) => Ok(HealthyEffects {
+            pruned: Vec::new(),
+            prune_error: Some(format!("{e:#}")),
+        }),
+    }
+}
+
+/// File and process effects of the transition into `RollingBack` (gate
+/// failed); `next` is what [`update_step`] returned. Precheck: the state is
+/// `RollingBack`, `previous` is set and `releases/<previous>/` is on disk —
+/// otherwise `Err` with the disk untouched. Then, in the crash-safe order:
+/// [`switch_current`] to `previous` → write the state → delete `.pending`
+/// and `.attempt`. A crash before the state is written restarts `previous`
+/// with a live marker, which on start yields `rolled-back` — safe.
+/// `switch_current` moves the `previous` link onto the former `current`
+/// (the failed candidate) — the stage 5 behaviour, kept on purpose. The
+/// restart (or the non-zero exit) is returned, not performed.
+pub fn effects_rolling_back(
+    dir: &Path,
+    next: &UpdateState,
+    env: &RestartEnv,
+) -> Result<RestartAction> {
+    ensure!(
+        next.state == ReleaseState::RollingBack,
+        "rolling back: state is {:?}, not RollingBack",
+        next.state
+    );
+    let Some(previous) = next.previous.as_ref() else {
+        bail!("rolling back: state is RollingBack but previous is unset");
+    };
+    let vdir = release_version_dir(dir, &previous.to_string())?;
+    ensure!(
+        vdir.is_dir(),
+        "rolling back: release {previous} is not on disk: {}",
+        vdir.display()
+    );
+
+    switch_current(dir, previous).context("rolling back: switch current")?;
+    save_update_state(dir, next).context("rolling back: save state")?;
+    clear_pending_marker(dir).context("rolling back: clear .pending")?;
+    clear_attempt_marker(dir).context("rolling back: clear .attempt")?;
+    Ok(env.action(&format!(
+        "выход с кодом ≠ 0: current возвращён на {previous}"
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4004,4 +4299,595 @@ mod update_tests {
     }
 
     // КОНЕЦ БЛОКА ТЕСТОВ 6a
+}
+
+// ===========================================================================
+// Stage 6b-1 tests: state/marker I/O and transition effects.
+// ===========================================================================
+
+#[cfg(test)]
+mod effects_tests {
+    use super::*;
+
+    /// Fresh `<tmp>/em-effects-<name>-<pid>`; the test removes it at the end.
+    fn tmpdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("em-effects-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn v(s: &str) -> semver::Version {
+        semver::Version::parse(s).unwrap()
+    }
+
+    /// The temp file [`write_text_atomic`] uses for `path`.
+    fn tmp_of(path: &Path) -> PathBuf {
+        PathBuf::from(format!("{}.tmp", path.display()))
+    }
+
+    /// `dir/releases/<v>/echoeye` with any body — `switch_current` checks
+    /// the directory, not the file.
+    fn staged_release(dir: &Path, version: &str) -> semver::Version {
+        let file = dir.join(RELEASES_DIRNAME).join(version).join(RELEASE_BIN_DEFAULT);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"binary").unwrap();
+        v(version)
+    }
+
+    /// 0.2.0 installed, then 0.3.0 (`previous` = 0.2.0), both markers on
+    /// disk — the picture while the candidate runs its gate.
+    /// Returns (0.2.0, 0.3.0).
+    fn candidate_on_disk(dir: &Path) -> (semver::Version, semver::Version) {
+        let old = staged_release(dir, "0.2.0");
+        let new = staged_release(dir, "0.3.0");
+        switch_current(dir, &old).unwrap();
+        switch_current(dir, &new).unwrap();
+        write_pending_marker(dir, &new).unwrap();
+        std::fs::write(attempt_marker_path(dir), b"1\n").unwrap();
+        (old, new)
+    }
+
+    /// The unit is known: the restart can be requested.
+    fn auto() -> RestartEnv {
+        RestartEnv::from_opt(Some("echoeye.service".into()))
+    }
+
+    /// A `Pending` document for `new`, as `update_step` would return it.
+    fn pending_state(new: &semver::Version, old: Option<semver::Version>, now: u64) -> UpdateState {
+        let mut next = UpdateState::new(now);
+        next.state = ReleaseState::Pending;
+        next.target = Some(new.clone());
+        next.pending = Some(PendingMarker {
+            version: new.clone(),
+            since: now,
+        });
+        next.previous = old;
+        next
+    }
+
+    // ---------- 1–6: update-state.json and the two markers ----------
+
+    #[test]
+    fn update_state_roundtrip_leaves_no_tmp_file() {
+        let dir = tmpdir("state_roundtrip");
+        let mut st = UpdateState::new(11);
+        st.state = ReleaseState::Pending;
+        st.target = Some(v("0.3.0"));
+        st.pending = Some(PendingMarker {
+            version: v("0.3.0"),
+            since: 11,
+        });
+        st.previous = Some(v("0.2.0"));
+        st.reason = "кандидат: жду гейт".into();
+
+        save_update_state(&dir, &st).unwrap();
+        assert_eq!(load_update_state(&dir).unwrap(), st);
+        assert!(update_state_path(&dir).is_file());
+        assert!(!tmp_of(&update_state_path(&dir)).exists());
+
+        // Over an existing file the temp is renamed away as well.
+        st.state = ReleaseState::Healthy;
+        save_update_state(&dir, &st).unwrap();
+        assert_eq!(load_update_state(&dir).unwrap(), st);
+        assert!(!tmp_of(&update_state_path(&dir)).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_update_state_missing_file_is_fresh() {
+        let dir = tmpdir("state_missing");
+        let st = load_update_state(&dir).unwrap();
+        assert_eq!(st.state, ReleaseState::Idle);
+        assert!(st.blocked.is_empty());
+        assert!(st.pending.is_none());
+        assert!(st.previous.is_none());
+        assert_eq!(st, UpdateState::new(0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_update_state_corrupt_file_is_error() {
+        let dir = tmpdir("state_corrupt");
+        std::fs::write(update_state_path(&dir), b"{not json").unwrap();
+        let err = load_update_state(&dir).unwrap_err();
+        assert!(format!("{err:#}").contains("update-state.json"), "{err:#}");
+        // Valid JSON of the wrong shape: still an error, not a guessed state.
+        std::fs::write(update_state_path(&dir), br#"{"state": 42}"#).unwrap();
+        assert!(load_update_state(&dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pending_marker_write_read_clear_roundtrip() {
+        let dir = tmpdir("pending_roundtrip");
+        assert_eq!(read_pending_marker(&dir).unwrap(), None);
+        std::fs::create_dir_all(dir.join(RELEASES_DIRNAME)).unwrap();
+        let target = v("0.3.0");
+        write_pending_marker(&dir, &target).unwrap();
+        assert_eq!(read_pending_marker(&dir).unwrap(), Some(target));
+        let text = std::fs::read_to_string(pending_marker_path(&dir)).unwrap();
+        assert_eq!(text, "0.3.0\n");
+        assert!(!tmp_of(&pending_marker_path(&dir)).exists());
+
+        clear_pending_marker(&dir).unwrap();
+        assert!(!pending_marker_path(&dir).exists());
+        assert_eq!(read_pending_marker(&dir).unwrap(), None);
+
+        // Not a version: an error, never a guessed candidate.
+        std::fs::write(pending_marker_path(&dir), b"0.3.x\n").unwrap();
+        let err = read_pending_marker(&dir).unwrap_err();
+        assert!(format!("{err:#}").contains(".pending"), "{err:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clear_pending_marker_without_file_is_ok() {
+        let dir = tmpdir("pending_clear_missing");
+        // Not even a releases/ directory yet.
+        clear_pending_marker(&dir).unwrap();
+        std::fs::create_dir_all(dir.join(RELEASES_DIRNAME)).unwrap();
+        clear_pending_marker(&dir).unwrap();
+        assert!(!pending_marker_path(&dir).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn attempt_marker_read_absent_zero_garbage_error() {
+        let dir = tmpdir("attempt_marker");
+        std::fs::create_dir_all(dir.join(RELEASES_DIRNAME)).unwrap();
+        assert_eq!(read_attempt(&dir).unwrap(), 0);
+
+        std::fs::write(attempt_marker_path(&dir), b"7\n").unwrap();
+        assert_eq!(read_attempt(&dir).unwrap(), 7);
+        std::fs::write(attempt_marker_path(&dir), "5").unwrap();
+        assert_eq!(read_attempt(&dir).unwrap(), 5);
+        std::fs::write(attempt_marker_path(&dir), b"x").unwrap();
+        let err = read_attempt(&dir).unwrap_err();
+        assert!(format!("{err:#}").contains(".attempt"), "{err:#}");
+
+        clear_attempt_marker(&dir).unwrap();
+        assert!(!attempt_marker_path(&dir).exists());
+        assert_eq!(read_attempt(&dir).unwrap(), 0);
+        // Deleting what is already gone is fine.
+        clear_attempt_marker(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ---------- 7–12: effects of the three transitions ----------
+
+    #[test]
+    fn effects_enter_pending_writes_state_markers_and_switches_current() {
+        let dir = tmpdir("enter_pending");
+        let (old, new) = candidate_on_disk(&dir);
+        let next = pending_state(&new, Some(old.clone()), 20);
+
+        let action = effects_enter_pending(&dir, &next, &auto()).unwrap();
+        assert_eq!(
+            action,
+            RestartAction::Requested {
+                unit: "echoeye.service".into()
+            }
+        );
+
+        assert_eq!(current_version(&dir).unwrap(), Some(new.clone()));
+        assert_eq!(previous_version(&dir).unwrap(), Some(old));
+        assert_eq!(read_pending_marker(&dir).unwrap(), Some(new.clone()));
+        assert_eq!(load_update_state(&dir).unwrap(), next);
+        // The old candidate's counter is gone: the new one starts from 0.
+        assert!(!attempt_marker_path(&dir).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn effects_enter_pending_without_unit_returns_manual() {
+        let dir = tmpdir("enter_pending_manual");
+        let (_old, new) = candidate_on_disk(&dir);
+        let next = pending_state(&new, None, 20);
+
+        let env = RestartEnv::from_opt(Some(String::new()));
+        assert_eq!(env.unit_name, None);
+        assert!(!env.is_auto());
+        assert_eq!(
+            effects_enter_pending(&dir, &next, &env).unwrap(),
+            RestartAction::Manual {
+                command: "рестарт руками: current переведён на 0.3.0 (EM_UNIT_NAME не задан)".into()
+            }
+        );
+        assert_eq!(current_version(&dir).unwrap(), Some(new));
+
+        // Whitespace is "no unit" too; a real name is kept as is.
+        assert!(!RestartEnv::from_opt(Some("   ".into())).is_auto());
+        assert!(!RestartEnv::from_opt(None).is_auto());
+        assert!(RestartEnv::from_opt(Some("echoeye.service".into())).is_auto());
+        assert_eq!(RestartEnv::default(), RestartEnv::from_opt(None));
+        assert_eq!(
+            RestartEnv::from_env(),
+            RestartEnv::from_opt(std::env::var("EM_UNIT_NAME").ok())
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn effects_enter_pending_missing_target_dir_changes_nothing() {
+        let dir = tmpdir("enter_pending_no_target");
+        let old = staged_release(&dir, "0.2.0");
+        switch_current(&dir, &old).unwrap();
+        let next = pending_state(&v("0.3.0"), Some(old.clone()), 20);
+
+        let err = effects_enter_pending(&dir, &next, &auto()).unwrap_err();
+        assert!(format!("{err:#}").contains("0.3.0"), "{err:#}");
+        assert!(!update_state_path(&dir).exists());
+        assert_eq!(read_pending_marker(&dir).unwrap(), None);
+        assert_eq!(current_version(&dir).unwrap(), Some(old.clone()));
+        assert_eq!(previous_version(&dir).unwrap(), None);
+
+        // A wrong state or a missing marker is an Err before any I/O too.
+        let mut bad = next.clone();
+        bad.state = ReleaseState::Healthy;
+        assert!(effects_enter_pending(&dir, &bad, &auto()).is_err());
+        bad = next;
+        bad.pending = None;
+        assert!(effects_enter_pending(&dir, &bad, &auto()).is_err());
+        assert!(!update_state_path(&dir).exists());
+        assert_eq!(current_version(&dir).unwrap(), Some(old));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn effects_healthy_clears_markers_and_saves_state() {
+        let dir = tmpdir("healthy");
+        let (old, new) = candidate_on_disk(&dir);
+        // A third release: within RELEASES_KEEP_DEFAULT, nothing to prune.
+        staged_release(&dir, "0.1.0");
+
+        let mut next = UpdateState::new(30);
+        next.state = ReleaseState::Healthy;
+        next.target = Some(new.clone());
+        next.previous = Some(old.clone());
+        next.last_attempt = Some(AttemptRecord {
+            version: new.clone(),
+            outcome: AttemptOutcome::Healthy,
+            reason: String::new(),
+            at: 30,
+        });
+
+        let fx = effects_healthy(&dir, &next).unwrap();
+        assert!(fx.pruned.is_empty(), "{:?}", fx.pruned);
+        assert_eq!(fx.prune_error, None);
+        assert_eq!(load_update_state(&dir).unwrap(), next);
+        assert!(!pending_marker_path(&dir).exists());
+        assert!(!attempt_marker_path(&dir).exists());
+        assert_eq!(current_version(&dir).unwrap(), Some(new));
+        assert_eq!(release_dirs(&dir).unwrap().len(), 3);
+
+        // Not Healthy: an Err.
+        let bad = UpdateState::new(30);
+        assert!(effects_healthy(&dir, &bad).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn effects_rolling_back_switches_current_to_previous() {
+        let dir = tmpdir("rolling_back");
+        let (old, new) = candidate_on_disk(&dir);
+        let mut next = UpdateState::new(40);
+        next.state = ReleaseState::RollingBack;
+        next.target = Some(new.clone());
+        next.previous = Some(old.clone());
+
+        let action = effects_rolling_back(&dir, &next, &auto()).unwrap();
+        assert_eq!(
+            action,
+            RestartAction::Requested {
+                unit: "echoeye.service".into()
+            }
+        );
+        assert_eq!(current_version(&dir).unwrap(), Some(old));
+        // Stage 5 behaviour, kept on purpose: `previous` now names the
+        // failed candidate.
+        assert_eq!(previous_version(&dir).unwrap(), Some(new.clone()));
+        assert_eq!(load_update_state(&dir).unwrap(), next);
+        assert!(!pending_marker_path(&dir).exists());
+        assert!(!attempt_marker_path(&dir).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Without a unit: manual, the text names the non-zero exit.
+        let dir2 = tmpdir("rolling_back_manual");
+        let (old2, new2) = candidate_on_disk(&dir2);
+        let mut next2 = UpdateState::new(40);
+        next2.state = ReleaseState::RollingBack;
+        next2.target = Some(new2);
+        next2.previous = Some(old2.clone());
+        assert_eq!(
+            effects_rolling_back(&dir2, &next2, &RestartEnv::from_opt(None)).unwrap(),
+            RestartAction::Manual {
+                command: "выход с кодом ≠ 0: current возвращён на 0.2.0 (EM_UNIT_NAME не задан)".into()
+            }
+        );
+        assert_eq!(current_version(&dir2).unwrap(), Some(old2));
+        std::fs::remove_dir_all(&dir2).unwrap();
+    }
+
+    #[test]
+    fn effects_rolling_back_without_previous_is_error() {
+        let dir = tmpdir("rolling_back_no_previous");
+        let (old, new) = candidate_on_disk(&dir);
+        let mut next = UpdateState::new(40);
+        next.state = ReleaseState::RollingBack;
+        next.target = Some(new.clone());
+        next.previous = None;
+        assert!(effects_rolling_back(&dir, &next, &auto()).is_err());
+
+        // Wrong state: an Err as well.
+        next.previous = Some(old.clone());
+        next.state = ReleaseState::Healthy;
+        assert!(effects_rolling_back(&dir, &next, &auto()).is_err());
+
+        // Previous named but not on disk: Err, and still nothing touched.
+        next.state = ReleaseState::RollingBack;
+        next.previous = Some(v("9.9.9"));
+        assert!(effects_rolling_back(&dir, &next, &auto()).is_err());
+
+        assert!(!update_state_path(&dir).exists());
+        assert_eq!(current_version(&dir).unwrap(), Some(new));
+        assert_eq!(previous_version(&dir).unwrap(), Some(old));
+        assert_eq!(read_pending_marker(&dir).unwrap(), Some(v("0.3.0")));
+        assert_eq!(read_attempt(&dir).unwrap(), 1);
+        assert_eq!(release_dirs(&dir).unwrap().len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+// ===========================================================================
+// Stage 6b-1 tests: launcher.sh — run through bash in a temp directory
+// against fake bash binaries; each test returns when bash is unavailable.
+// ===========================================================================
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+    use std::process::{Command, Output};
+
+    /// Fresh `<tmp>/em-launcher-<name>-<pid>`; the test removes it at the end.
+    fn tmpdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("em-launcher-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn v(s: &str) -> semver::Version {
+        semver::Version::parse(s).unwrap()
+    }
+
+    /// Whether bash can be run at all; without it the launcher tests return.
+    fn has_bash() -> bool {
+        !Command::new("bash").arg("--version").output().is_err()
+    }
+
+    /// The repo's launcher.sh copied next to the fake releases.
+    fn install_launcher(dir: &Path) -> PathBuf {
+        let script = dir.join("launcher.sh");
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/launcher.sh"), &script).unwrap();
+        script
+    }
+
+    /// `dir/releases/<v>/echoeye` — a bash script with `body`, mode 0755.
+    /// `body` runs from the script's directory (the launcher cd's there), so
+    /// `releases/...` is a valid relative path inside it.
+    fn fake_binary(dir: &Path, version: &str, body: &str) -> semver::Version {
+        let file = dir.join(RELEASES_DIRNAME).join(version).join(RELEASE_BIN_DEFAULT);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        v(version)
+    }
+
+    /// `launcher.sh run .` — the unit's command line — from `cwd`.
+    fn run_from(cwd: &Path, script: &Path) -> Output {
+        Command::new("bash")
+            .arg(script)
+            .args(["run", "."])
+            .current_dir(cwd)
+            .output()
+            .unwrap()
+    }
+
+    /// `launcher.sh run .` from the node directory, as the unit does.
+    fn run(dir: &Path, script: &Path) -> Output {
+        run_from(dir, script)
+    }
+
+    fn stderr(out: &Output) -> String {
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    fn stdout(out: &Output) -> String {
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn launcher_normal_start_removes_attempt_counter() {
+        if !has_bash() {
+            return;
+        }
+        let dir = tmpdir("normal_start");
+        let script = install_launcher(&dir);
+        // The binary leaves a trace, so "it ran" is a fact.
+        fake_binary(&dir, "0.2.0", "echo ran > ran.marker");
+        switch_current(&dir, &v("0.2.0")).unwrap();
+        std::fs::write(attempt_marker_path(&dir), "5\n").unwrap();
+
+        let out = run(&dir, &script);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(dir.join("ran.marker").is_file());
+        assert!(!attempt_marker_path(&dir).exists());
+        assert_eq!(read_attempt(&dir).unwrap(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn launcher_candidate_start_increments_attempt_before_exec() {
+        if !has_bash() {
+            return;
+        }
+        let dir = tmpdir("candidate_start");
+        let script = install_launcher(&dir);
+        // Both binaries print the counter they were started under.
+        fake_binary(&dir, "0.2.0", "cat releases/.attempt");
+        fake_binary(&dir, "0.3.0", "cat releases/.attempt");
+        switch_current(&dir, &v("0.2.0")).unwrap();
+        switch_current(&dir, &v("0.3.0")).unwrap();
+        write_pending_marker(&dir, &v("0.3.0")).unwrap();
+
+        let first = run(&dir, &script);
+        assert!(first.status.success(), "{}", stderr(&first));
+        assert_eq!(stdout(&first), "1\n");
+        assert_eq!(read_attempt(&dir).unwrap(), 1);
+        // First attempt: current stays on the candidate.
+        assert_eq!(current_version(&dir).unwrap(), Some(v("0.3.0")));
+
+        let second = run(&dir, &script);
+        assert!(second.status.success(), "{}", stderr(&second));
+        assert_eq!(stdout(&second), "2\n");
+        assert_eq!(read_attempt(&dir).unwrap(), 2);
+        assert_eq!(read_pending_marker(&dir).unwrap(), Some(v("0.3.0")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn launcher_second_attempt_switches_current_to_previous() {
+        if !has_bash() {
+            return;
+        }
+        let dir = tmpdir("second_attempt");
+        let script = install_launcher(&dir);
+        // The candidate crashes before main; the previous release is fine.
+        fake_binary(&dir, "0.3.0", "echo candidate >> runs.log; exit 1");
+        fake_binary(&dir, "0.2.0", "echo previous >> runs.log; exit 0");
+        switch_current(&dir, &v("0.2.0")).unwrap();
+        switch_current(&dir, &v("0.3.0")).unwrap();
+        write_pending_marker(&dir, &v("0.3.0")).unwrap();
+
+        let first = run(&dir, &script);
+        assert_eq!(first.status.code(), Some(1), "{}", stderr(&first));
+        assert_eq!(current_version(&dir).unwrap(), Some(v("0.3.0")));
+
+        let second = run(&dir, &script);
+        assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+        assert_eq!(current_version(&dir).unwrap(), Some(v("0.2.0")));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("runs.log")).unwrap(),
+            "candidate\nprevious\n"
+        );
+        // The markers stay: the daemon on the previous release takes them down.
+        assert_eq!(read_pending_marker(&dir).unwrap(), Some(v("0.3.0")));
+        assert_eq!(read_attempt(&dir).unwrap(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn launcher_stops_without_previous_on_second_attempt() {
+        if !has_bash() {
+            return;
+        }
+        let dir = tmpdir("no_previous");
+        let script = install_launcher(&dir);
+        fake_binary(&dir, "0.3.0", "echo candidate >> runs.log; exit 1");
+        // `current` → 0.3.0 straight away: there is no previous link.
+        switch_current(&dir, &v("0.3.0")).unwrap();
+        assert_eq!(previous_version(&dir).unwrap(), None);
+        write_pending_marker(&dir, &v("0.3.0")).unwrap();
+
+        let first = run(&dir, &script);
+        assert_eq!(first.status.code(), Some(1), "{}", stderr(&first));
+        let second = run(&dir, &script);
+        assert_ne!(second.status.code(), Some(0), "{second:?}");
+        assert!(stderr(&second).contains("launcher:"), "{}", stderr(&second));
+        // current untouched; the candidate ran once — on the first start.
+        assert_eq!(current_version(&dir).unwrap(), Some(v("0.3.0")));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("runs.log")).unwrap(),
+            "candidate\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn launcher_stops_when_current_is_broken() {
+        if !has_bash() {
+            return;
+        }
+        let dir = tmpdir("no_current");
+        let script = install_launcher(&dir);
+        // A release on disk, but no `current` link. Had the binary run, it
+        // would have left a trace.
+        fake_binary(&dir, "0.2.0", "echo ran > ran.marker");
+
+        let out = run(&dir, &script);
+        assert_ne!(out.status.code(), Some(0), "{out:?}");
+        assert!(stderr(&out).contains("launcher:"), "{}", stderr(&out));
+        assert!(!dir.join("ran.marker").exists());
+
+        // A dangling `current` is the same picture: nothing to exec.
+        std::os::unix::fs::symlink(
+            "9.9.9",
+            dir.join(RELEASES_DIRNAME).join(RELEASE_CURRENT_LINK),
+        )
+        .unwrap();
+        let out = run(&dir, &script);
+        assert_ne!(out.status.code(), Some(0), "{out:?}");
+        assert!(stderr(&out).contains("launcher:"), "{}", stderr(&out));
+        assert!(!dir.join("ran.marker").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn launcher_passes_arguments_and_keeps_pid() {
+        if !has_bash() {
+            return;
+        }
+        let dir = tmpdir("args_pid");
+        let script = install_launcher(&dir);
+        // Arguments one per line, then the parent pid and the working directory.
+        fake_binary(
+            &dir,
+            "0.2.0",
+            "printf '%s\\n' \"$@\"; echo \"ppid=$PPID\"; echo \"pwd=$PWD\"",
+        );
+        switch_current(&dir, &v("0.2.0")).unwrap();
+
+        // Started from elsewhere: the cwd must still be the script's directory.
+        let out = run_from(&std::env::temp_dir(), &script);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let lines: Vec<String> = stdout(&out).lines().map(str::to_string).collect();
+        assert_eq!(lines[0], "run");
+        assert_eq!(lines[1], ".");
+        // exec, not a nested run: the binary's parent is this test process.
+        assert_eq!(lines[2], format!("ppid={}", std::process::id()));
+        assert_eq!(lines[3], format!("pwd={}", dir.canonicalize().unwrap().display()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
