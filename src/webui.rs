@@ -522,6 +522,11 @@ struct UiState {
     checks: Vec<HttpCheckSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
     channels: Option<UiChannels>,
+    /// 8c-3: the same `ReleaseStatusReport` `/api/release/status` serves,
+    /// built by the same `release_report` from the live `NodeState` — the
+    /// dashboard only renders it. Versions, states and the embedded key's
+    /// id travel here; nothing secret does.
+    release: crate::release::ReleaseStatusReport,
 }
 
 /// Mask any `user:pass@` credentials inside a URL for browser
@@ -602,10 +607,11 @@ fn api_json(v: impl Serialize) -> Response {
 /// surfaces here, see the stage-b tests).
 async fn ui_state(State(web): State<Arc<WebUi>>) -> Response {
     let snap = web.node.snapshot_msg();
+    let now_ms = Ts::now().unix_ms();
     api_json(UiState {
         from: snap.from,
         revision: snap.revision,
-        now_ms: Ts::now().unix_ms(),
+        now_ms,
         parent: *web.node.parent.read().unwrap(),
         nodes: snap
             .nodes
@@ -620,6 +626,7 @@ async fn ui_state(State(web): State<Arc<WebUi>>) -> Response {
         docker: snap.docker,
         checks: masked_checks(&web.node),
         channels: mask_channels(snap.channels),
+        release: crate::release::release_report(&web.node, now_ms, &std::collections::HashMap::new()),
     })
 }
 
@@ -2265,5 +2272,98 @@ mod tests {
         let r = c.get(format!("{base}/")).send().await.unwrap();
         assert_eq!(r.status(), 303);
         assert_eq!(r.headers().get(reqwest::header::LOCATION).unwrap(), "/ui/");
+    }
+
+    /// 8c-3: `/api/ui/state` body with a logged-in session (200 asserted).
+    async fn ui_state_body(base: &str, c: &reqwest::Client, cookie: &str) -> String {
+        let r = c
+            .get(format!("{base}/api/ui/state"))
+            .header(reqwest::header::COOKIE, cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.text().await.unwrap()
+    }
+
+    /// 8c-3: `/api/ui/state` carries the daemon's own release report — the
+    /// same one `/api/release/status` serves. Until the update loop
+    /// publishes there is no own block and no rows; afterwards the own
+    /// block is Idle on the published version and this node is the single
+    /// self row. Versions travel as strings, the secret never does.
+    #[tokio::test]
+    async fn ui_state_carries_release_report_once_published() {
+        let node = node();
+        let base = spawn(router(node.clone())).await;
+        let c = client();
+        let cookie = session(&base, &c).await;
+
+        // before the loop publishes anything: no own block, no rows
+        let v: serde_json::Value =
+            serde_json::from_str(&ui_state_body(&base, &c, &cookie).await).unwrap();
+        assert!(v["release"]["own"].is_null());
+        assert!(v["release"]["latest"].is_null());
+        assert_eq!(v["release"]["nodes"].as_array().unwrap().len(), 0);
+        assert_eq!(v["release"]["behind_count"], 0);
+        assert_eq!(v["release"]["failed_count"], 0);
+
+        node.set_relstat(crate::release::NodeReleaseStatus {
+            running: semver::Version::parse("0.3.0").unwrap(),
+            have: vec![],
+            mode: crate::release::UpdateMode::Auto,
+            wave: 0,
+            attempt: None,
+            wait_reason: None,
+        });
+        node.set_own_update(crate::release::UpdateState::new(0));
+
+        // published: own block Idle on the relstat version, one self row
+        let body = ui_state_body(&base, &c, &cookie).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["release"]["own"]["running"], "0.3.0");
+        assert_eq!(v["release"]["own"]["state"], "idle");
+        assert_eq!(v["release"]["own"]["mode"], "auto");
+        assert!(v["release"]["own"]["latest"].is_null());
+        assert_eq!(v["release"]["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(v["release"]["nodes"][0]["is_self"], true);
+        assert_eq!(v["release"]["nodes"][0]["version"], "0.3.0");
+        assert_eq!(v["release"]["nodes"][0]["id"], 1);
+        assert_eq!(v["release"]["behind_count"], 0);
+        assert_eq!(v["release"]["failed_count"], 0);
+        assert!(!body.contains("test-secret"), "network secret");
+    }
+
+    /// 8c-3: the dashboard skeleton carries the release block and the
+    /// «Версия» column, and the script renders them (CSP forbids inline,
+    /// so the markers live in the served files themselves).
+    #[tokio::test]
+    async fn dashboard_assets_carry_release_block() {
+        let base = spawn(router(node())).await;
+        let c = client();
+        let cookie = session(&base, &c).await;
+
+        let r = c
+            .get(format!("{base}/ui/"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let html = r.text().await.unwrap();
+        assert!(html.contains("release-own"), "own block line");
+        assert!(html.contains("release-totals"), "totals line");
+        assert!(html.contains("<th>Версия</th>"), "version column");
+
+        let r = c
+            .get(format!("{base}/ui/app.js"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let js = r.text().await.unwrap();
+        assert!(js.contains("function renderRelease()"), "release block renderer");
+        assert!(js.contains("function versionCell("), "version column cell");
+        assert!(!js.contains("innerHTML"), "DOM built via textContent only");
     }
 }

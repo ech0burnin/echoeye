@@ -169,6 +169,66 @@
     setText("channel", line);
   }
 
+  // ---------- release (stage 8c-3) ----------
+  // `state.release` is the daemon's own release report (the same one
+  // /api/release/status serves): nothing is derived here.
+
+  function releaseRow(id) {
+    var rel = state && state.release;
+    var rows = (rel && rel.nodes) || [];
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].id === id) return rows[i];
+    }
+    return null;
+  }
+
+  function renderRelease() {
+    if (!state) return;
+    var rel = state.release || null;
+    var own = rel && rel.own ? rel.own : null;
+    if (!own) {
+      setText("release-own", "релиз: нет данных — update-луп ещё ничего не опубликовал");
+    } else {
+      var parts = [
+        "релиз: running " + own.running,
+        "latest " + (own.latest || "—"),
+        "состояние " + own.state,
+        "режим " + own.mode + " · волна " + own.wave
+      ];
+      if (own.attempt) parts.push("попытка " + own.attempt.version + ": " + own.attempt.outcome);
+      if (own.wait_reason) parts.push("ждёт: " + own.wait_reason);
+      setText("release-own", parts.join(" · "));
+    }
+    setText("release-totals",
+      "latest " + ((rel && rel.latest) || "—") +
+      " · отстали " + (rel ? rel.behind_count : 0) +
+      " · провалов " + (rel ? rel.failed_count : 0));
+  }
+
+  // «Версия» cell of one node row: failed is red with the reason, a node
+  // behind latest is highlighted, a legacy binary needs a manual switch;
+  // a node the report has no row for shows «—».
+  function versionCell(n) {
+    var rr = releaseRow(n.id);
+    if (!rr) return td(null);
+    var cell;
+    if (rr.failed) {
+      var why = rr.attempt ? rr.attempt.version + ": " + rr.attempt.outcome : "нет данных о попытке";
+      cell = td(rr.version + " · провал: " + why, "fail");
+    } else if (rr.behind) {
+      cell = td(rr.version + " · отстала" + (rr.legacy ? " · нужен ручной переход" : ""), "behind");
+    } else if (rr.legacy) {
+      cell = td(rr.version + " · нужен ручной переход", "unknown");
+    } else {
+      cell = td(rr.version);
+    }
+    if (rr.wait_reason && !rr.failed) {
+      cell.textContent += " · ждёт";
+      cell.title = rr.wait_reason;
+    }
+    return cell;
+  }
+
   function renderNodes() {
     if (!state) return;
     var nodes = (state.nodes || []).slice().sort(function (a, b) { return a.id - b.id; });
@@ -197,13 +257,14 @@
       nameCell.insertBefore(dot, nameCell.firstChild);
       tbody.appendChild(tr([
         nameCell,
+        versionCell(n),
         td(n.address),
         td(fmtAge(age)),
         td(alive ? "живой" : "тихая", alive ? "ok" : "fail")
       ]));
     }
     if (!shown) {
-      emptyRow(tbody, nodes.length ? "под фильтр ничего не подходит" : "нод нет", 4);
+      emptyRow(tbody, nodes.length ? "под фильтр ничего не подходит" : "нод нет", 5);
     }
     countCaption("nodes-count", shown, nodes.length, nodesFilter !== "all");
 
@@ -334,6 +395,7 @@
 
   function renderAll() {
     renderHeader();
+    renderRelease();
     renderNodes();
     renderChecks();
     renderCheckList();

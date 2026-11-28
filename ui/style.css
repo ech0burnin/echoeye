@@ -16,6 +16,7 @@
   --ok: #7fd18a;
   --fail: #e2778d;
   --unknown: #7d8a9c;
+  --warn: #e5c07b;
   --danger-bg: #52323c;
   --danger-line: #6d4451;
   --danger-fg: #d8dfe9;
@@ -32,6 +33,7 @@
     --ok: #2c8a3d;
     --fail: #b3324b;
     --unknown: #6b7684;
+    --warn: #8a5a00;
     --danger-bg: #f6e2e7;
     --danger-line: #e3b8c3;
     --danger-fg: #b3324b;
@@ -140,7 +142,9 @@ table.grid th { color: var(--muted); font-weight: normal; }
 table.grid td.ok { color: var(--ok); }
 table.grid td.fail { color: var(--fail); }
 table.grid td.unknown { color: var(--unknown); }
+table.grid td.behind { color: var(--warn); font-weight: bold; }
 
+p.release { margin: 0.3rem 0 0; }
 /* liveness dot */
 .dot {
   display: inline-block;
