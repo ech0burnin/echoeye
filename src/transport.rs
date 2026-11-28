@@ -102,6 +102,13 @@ pub struct NodeState {
     /// default. std Mutex on purpose: `observe` is synchronous and quick,
     /// callers must never hold the guard across an await (clippy agrees).
     pub events: Arc<std::sync::Mutex<crate::events::EventRecorder>>,
+    /// Binary releases (stage 6b-2): number of gossip rounds since load in
+    /// which at least one peer answered (`ok > 0`); the gossip loop
+    /// increments it after every such round. Read by the daemon's health
+    /// gate (`release::run_health_gate` through a `GossipProbe` closure
+    /// built in `cli::run`: the counter is above its start-time base).
+    /// Runtime-only state: never persisted, never part of admin_hash.
+    pub gossip_ok_rounds: std::sync::atomic::AtomicU64,
 }
 
 impl NodeState {
@@ -126,6 +133,7 @@ impl NodeState {
             release_pubkey: Arc::new(RwLock::new(crate::release::baked_pubkey_or_none())),
             tunnels: tokio::sync::Mutex::new(None),
             events,
+            gossip_ok_rounds: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -148,6 +156,7 @@ impl NodeState {
             release_pubkey: Arc::new(RwLock::new(crate::release::baked_pubkey_or_none())),
             tunnels: tokio::sync::Mutex::new(None),
             events,
+            gossip_ok_rounds: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -631,6 +640,16 @@ pub fn set_edge_latency(cfg: &RwLock<NetworkConfig>, x: u32, y: u32, ms: u64) {
     g.recompute_hash();
 }
 
+/// Binary releases (stage 6b-2): whether this node has peers a gossip round
+/// can dial — the same predicates `gossip_round` filters its targets by
+/// (not self, and an `address` or an `ssh` dial). The health gate's gossip
+/// item is skipped when this is false: a lone node never completes a round.
+pub fn has_dialable_peers(cfg: &NetworkConfig) -> bool {
+    cfg.nodes
+        .iter()
+        .any(|n| n.id != cfg.self_id && (n.address.is_some() || n.ssh.is_some()))
+}
+
 /// One gossip pass: push our snapshot to every reachable peer, merge replies,
 /// measure RTT, persist. Returns (peer_id, Some(latency_ms)) per peer, None on failure.
 ///
@@ -774,6 +793,13 @@ pub fn spawn_gossip_loop(state: Arc<NodeState>) -> tokio::task::JoinHandle<()> {
             let results = gossip_round(&state, &client).await;
             let ok = results.iter().filter(|(_, l)| l.is_some()).count();
             tracing::debug!(peers = results.len(), ok, "gossip round done");
+            // Binary releases (stage 6b-2): a round with at least one
+            // answering peer is what the health gate's gossip item waits for.
+            if ok > 0 {
+                state
+                    .gossip_ok_rounds
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let now_ms = crate::checks::chrono_pseudo::Ts::now().unix_ms();
             // M3.7: fold peer liveness into the event recorder — this
             // node's OWN view, one observation per known peer per round.

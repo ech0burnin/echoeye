@@ -1992,6 +1992,405 @@ pub fn effects_rolling_back(
     )))
 }
 
+// ---------------------------------------------------------------------------
+// Stage 6b-2: the start of the daemon and the health gate (DECISIONS §3, §5).
+// The async half of 6b: the sync layer above does the file work, this block
+// decides WHEN — the `health_secs` window after the candidate started — and
+// wraps the effects around the two transitions it feeds (`Started`,
+// `HealthGate`). The effects never end the process: the gate returns a
+// `GateOutcome` and the caller (cli::run) acts on it. The update loop and
+// `Tick` are stage 7.
+// ---------------------------------------------------------------------------
+
+/// Length of the health gate window, secs: every item must be satisfied
+/// within this time from the daemon's start (DECISIONS «Health-гейт»).
+pub const HEALTH_GATE_SECS: u64 = 120;
+/// The process must have stayed alive this long, secs, before the gate may
+/// pass (DECISIONS: «процесс жив без паники ≥ 30 с от старта»).
+pub const HEALTH_ALIVE_SECS: u64 = 30;
+/// How often the gate polls its items, ms.
+pub const GATE_POLL_MS: u64 = 2000;
+/// Timeout of one `GET /api/health`, secs.
+pub const HEALTH_CALL_TIMEOUT_SECS: u64 = 5;
+/// Timeout of `systemctl --user restart`, secs (DECISIONS §5).
+pub const RESTART_TIMEOUT_SECS: u64 = 30;
+
+/// The gossip item of the health gate as the gate sees it: `true` once a
+/// gossip round succeeded since the gate started. `Arc<dyn Fn>` so the gate
+/// task owns the probe without generics; `None` = this node has no dialable
+/// peers ([`crate::transport::has_dialable_peers`] is false) and the item
+/// is skipped — a lone node never completes a round.
+pub type GossipProbe = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Parameters of [`run_health_gate`]. `Debug` is written by hand: a
+/// `dyn Fn` probe has no `Debug`.
+#[derive(Clone)]
+pub struct GateOptions {
+    /// `host:port` of THIS node's listener: `127.0.0.1:<listen_port>`.
+    pub listen_addr: String,
+    /// The gate window, secs, counted from the daemon's start.
+    pub health_secs: u64,
+    /// Minimum uptime before the gate may pass, secs.
+    pub alive_secs: u64,
+    /// Poll period, ms.
+    pub poll_ms: u64,
+    /// The gossip item: `None` when the node has no dialable peers.
+    pub gossip: Option<GossipProbe>,
+}
+
+impl std::fmt::Debug for GateOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GateOptions")
+            .field("listen_addr", &self.listen_addr)
+            .field("health_secs", &self.health_secs)
+            .field("alive_secs", &self.alive_secs)
+            .field("poll_ms", &self.poll_ms)
+            .field("gossip", &self.gossip.is_some())
+            .finish()
+    }
+}
+
+impl GateOptions {
+    /// Production defaults: [`HEALTH_GATE_SECS`] window,
+    /// [`HEALTH_ALIVE_SECS`] alive, [`GATE_POLL_MS`] poll; the gossip
+    /// item is the caller's to add.
+    pub fn new(listen_addr: String) -> Self {
+        GateOptions {
+            listen_addr,
+            health_secs: HEALTH_GATE_SECS,
+            alive_secs: HEALTH_ALIVE_SECS,
+            poll_ms: GATE_POLL_MS,
+            gossip: None,
+        }
+    }
+}
+
+/// What the gate decided; `reason` goes into the state machine verbatim
+/// (`откат: <reason>` in `update-state.json`), so it is Russian like the
+/// other reasons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateVerdict {
+    /// Every item was satisfied within the window.
+    pub passed: bool,
+    /// Why not — the items that stayed unsatisfied; empty on success.
+    pub reason: String,
+}
+
+/// One `GET /api/health` on our own listener under
+/// [`HEALTH_CALL_TIMEOUT_SECS`]; `Ok` only when the JSON says
+/// `status == "ok"` AND `version == pending`. The `Err` text ends up in
+/// the verdict's reason, so it is Russian like the other reasons. Every
+/// network failure is an `Err` — nothing here panics. Note:
+/// [`crate::transport::NodeClient::health`] does not check the HTTP status;
+/// a non-2xx reply is caught only through its body (axum's own 500 carries
+/// none, so the JSON parse fails) — a 500 with an ok-looking body would
+/// pass this check.
+async fn check_local_health(
+    client: &crate::transport::NodeClient,
+    listen_addr: &str,
+    pending: &semver::Version,
+) -> Result<()> {
+    let call = client.health(listen_addr);
+    let value = match tokio::time::timeout(
+        std::time::Duration::from_secs(HEALTH_CALL_TIMEOUT_SECS),
+        call,
+    )
+    .await
+    {
+        Ok(Ok(value)) => value,
+        Ok(Err(e)) => bail!("нет ответа /api/health: {e:#}"),
+        Err(_) => bail!(
+            "нет ответа /api/health: таймаут {} с",
+            HEALTH_CALL_TIMEOUT_SECS
+        ),
+    };
+    let status = value
+        .get("status")
+        .and_then(|s| s.as_str())
+        .unwrap_or_default();
+    let version = value
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    ensure!(
+        status == "ok",
+        "/api/health: status = {status:?}, ожидался \"ok\""
+    );
+    ensure!(
+        version == pending.to_string(),
+        "/api/health: version = {version:?}, ожидался {pending}"
+    );
+    Ok(())
+}
+
+/// Run the health gate of DECISIONS «Health-гейт» for the candidate
+/// `pending`: poll every `poll_ms` until `started_at + health_secs`. Passed
+/// = (the local item was satisfied at least once) AND (the gossip item was
+/// satisfied at least once, or is not required) AND (`alive_secs` have
+/// passed since `started_at`). Not passed = the deadline came first:
+/// `reason` lists what stayed unsatisfied, with the last local error. Items
+/// are sticky — one successful round is the requirement, not a streak. The
+/// last poll happens at or after the deadline, so a listener that came up
+/// just in time is still seen.
+pub async fn run_health_gate(
+    client: &crate::transport::NodeClient,
+    opts: &GateOptions,
+    pending: &semver::Version,
+    started_at: std::time::Instant,
+) -> GateVerdict {
+    let deadline = started_at + std::time::Duration::from_secs(opts.health_secs);
+    let alive_at = started_at + std::time::Duration::from_secs(opts.alive_secs);
+    let poll = std::time::Duration::from_millis(opts.poll_ms);
+    let gossip_required = opts.gossip.is_some();
+    let mut local_seen = false;
+    let mut local_error = String::new();
+    let mut gossip_seen = false;
+
+    loop {
+        match check_local_health(client, &opts.listen_addr, pending).await {
+            Ok(()) => local_seen = true,
+            Err(e) => local_error = format!("{e:#}"),
+        }
+        if opts.gossip.as_ref().is_some_and(|probe| probe()) {
+            gossip_seen = true;
+        }
+        let now = std::time::Instant::now();
+        let alive_ok = now >= alive_at;
+        let gossip_ok = !gossip_required || gossip_seen;
+        if local_seen && gossip_ok && alive_ok {
+            return GateVerdict {
+                passed: true,
+                reason: String::new(),
+            };
+        }
+        if now >= deadline {
+            let elapsed = now.saturating_duration_since(started_at).as_secs();
+            let mut items = Vec::new();
+            if !local_seen {
+                if local_error.is_empty() {
+                    items.push("локальный /api/health не проверен".to_string());
+                } else {
+                    items.push(format!("локальный /api/health: {local_error}"));
+                }
+            }
+            if !gossip_ok {
+                items.push("нет успешного gossip-раунда".to_string());
+            }
+            if !alive_ok {
+                items.push(format!(
+                    "прошло {elapsed} с, нужно {}",
+                    opts.alive_secs
+                ));
+            }
+            return GateVerdict {
+                passed: false,
+                reason: format!(
+                    "health-гейт не пройден за {} с: {}",
+                    opts.health_secs,
+                    items.join("; ")
+                ),
+            };
+        }
+        let left = deadline.saturating_duration_since(now);
+        tokio::time::sleep(poll.min(left)).await;
+    }
+}
+
+/// Run `program args` detached from our stdio (all three streams to
+/// `/dev/null`) and wait up to `timeout_secs` for its exit code; a process
+/// outliving the timeout is killed. `Ok` only on exit code 0; `Err` names
+/// the command and what happened. The selfstats.rs pattern (systemctl
+/// probes), in one place for the update code.
+pub async fn run_detached(program: &str, args: &[&str], timeout_secs: u64) -> Result<()> {
+    use std::process::Stdio;
+
+    let mut shown = program.to_string();
+    for arg in args {
+        shown.push(' ');
+        shown.push_str(arg);
+    }
+    let run = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    let status = match tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs),
+        run,
+    )
+    .await
+    {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => bail!("run {shown}: {e}"),
+        Err(_) => bail!("run {shown}: timed out after {timeout_secs}s"),
+    };
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(code) => bail!("run {shown}: exit code {code}"),
+        None => bail!("run {shown}: killed by a signal"),
+    }
+}
+
+/// `systemctl --user restart <unit>` under [`RESTART_TIMEOUT_SECS`]
+/// (DECISIONS §5: the exit code is not acted upon — the daemon already
+/// switched `current`; the error is logged and the process runs on until
+/// the next restart). Only cli.rs calls it; tests exercise
+/// [`run_detached`] on `/bin/true`, `/bin/false` and `sleep` instead.
+pub async fn restart_unit(unit: &str) -> Result<()> {
+    run_detached(
+        "systemctl",
+        &["--user", "restart", unit],
+        RESTART_TIMEOUT_SECS,
+    )
+    .await
+}
+
+/// What the daemon's start made of the markers (DECISIONS §3, rows «старт»).
+#[derive(Debug, Clone)]
+pub struct StartOutcome {
+    /// The state after `update_step(Started)` — already saved to disk.
+    pub state: UpdateState,
+    /// `state == Pending`: THIS process is the candidate, the health gate
+    /// applies to it.
+    pub candidate: bool,
+}
+
+/// Seconds since the unix epoch — the state machine's `now_secs`.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The version of the running binary, from the crate's own `Cargo.toml`.
+fn running_version() -> Result<semver::Version> {
+    semver::Version::parse(env!("CARGO_PKG_VERSION")).context("parse CARGO_PKG_VERSION")
+}
+
+/// The facts the start and the gate-end steps read from disk — everything
+/// the `Started` and `HealthGate` transitions need besides the state
+/// itself. `now_secs` is the caller's; the rest is read here.
+fn step_facts(
+    dir: &Path,
+    env: &RestartEnv,
+    running: &semver::Version,
+    now_secs: u64,
+) -> Result<StepFacts> {
+    Ok(StepFacts {
+        running: running.clone(),
+        // Stage 7 replaces this with the node's update policy.
+        mode: UpdateMode::default(),
+        now_secs,
+        // The launcher's counter is read best-effort: a stray byte in
+        // `.attempt` must not keep the daemon from starting.
+        attempt: read_attempt(dir).ok(),
+        candidate: None,
+        wave_ready: false,
+        wave_reason: String::new(),
+        unit_name_set: env.is_auto(),
+        rollback_available: previous_version(dir)?.is_some(),
+    })
+}
+
+/// Start of the daemon, binary-releases half: read `update-state.json` and
+/// the markers, feed `Started`, save the new state (always) and do the
+/// file work of the `rolled-back` path — DECISIONS §3 rows 102/117: the
+/// daemon that started on `previous` with a live `.pending` removes
+/// `.pending` and `.attempt` (the launcher never does). A `RolledBack`
+/// coming from `state == rolling-back` has no marker to remove. Then
+/// either THIS process is the candidate (`Pending`: its own live marker is
+/// left alone and the health gate follows) or there is nothing more here —
+/// the update loop is stage 7. `running` is the version of the binary
+/// that actually runs, `now_secs` the clock.
+pub async fn start_update_with(
+    dir: &Path,
+    env: &RestartEnv,
+    running: &semver::Version,
+    now_secs: u64,
+) -> Result<StartOutcome> {
+    let state = load_update_state(dir)?;
+    let marker_existed = read_pending_marker(dir)?.is_some();
+    let facts = step_facts(dir, env, running, now_secs)?;
+    let next = update_step(&state, UpdateEvent::Started, &facts)?;
+    save_update_state(dir, &next).context("start: save state")?;
+    if marker_existed && next.state == ReleaseState::RolledBack {
+        clear_pending_marker(dir).context("start: clear .pending")?;
+        clear_attempt_marker(dir).context("start: clear .attempt")?;
+    }
+    let candidate = next.state == ReleaseState::Pending;
+    Ok(StartOutcome {
+        state: next,
+        candidate,
+    })
+}
+
+/// [`start_update_with`] for the real daemon: `running` is this binary's
+/// version, the clock is the system's.
+pub async fn start_update(dir: &Path, env: &RestartEnv) -> Result<StartOutcome> {
+    start_update_with(dir, env, &running_version()?, unix_now()).await
+}
+
+/// What the gate's end made of the transition: the file work is done, the
+/// process part is the caller's (`cli::run` restarts the unit or exits).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateOutcome {
+    /// Gate passed: state `healthy`, markers cleared; the running process
+    /// IS the new version — nothing to do.
+    Healthy,
+    /// Gate failed: `current` is back on `previous`, state `rolling-back`;
+    /// what to do with the process.
+    RolledBack { action: RestartAction },
+}
+
+/// Feed the gate's verdict to the state machine and do the file work of
+/// the transition it yields: `Healthy` → [`effects_healthy`],
+/// `RollingBack` → [`effects_rolling_back`]; anything else is an `Err`
+/// (`update_step` demands `Pending` and a `target`). `state` is what
+/// [`start_update_with`] returned, unchanged in between; `facts` carry the
+/// gate-end clock.
+pub async fn finish_gate(
+    dir: &Path,
+    state: &UpdateState,
+    verdict: GateVerdict,
+    facts: &StepFacts,
+    env: &RestartEnv,
+) -> Result<GateOutcome> {
+    let next = update_step(
+        state,
+        UpdateEvent::HealthGate {
+            passed: verdict.passed,
+            reason: verdict.reason,
+        },
+        facts,
+    )?;
+    match &next.state {
+        ReleaseState::Healthy => {
+            effects_healthy(dir, &next)?;
+            Ok(GateOutcome::Healthy)
+        }
+        ReleaseState::RollingBack => {
+            let action = effects_rolling_back(dir, &next, env)?;
+            Ok(GateOutcome::RolledBack { action })
+        }
+        other => bail!("finish gate: update_step gave {other:?}, expected Healthy or RollingBack"),
+    }
+}
+
+/// [`finish_gate`] with the facts read now — what the gate task in
+/// `cli::run` calls: the clock is the system's, `running` is this binary.
+pub async fn finish_gate_now(
+    dir: &Path,
+    state: &UpdateState,
+    verdict: GateVerdict,
+    env: &RestartEnv,
+) -> Result<GateOutcome> {
+    let facts = step_facts(dir, env, &running_version()?, unix_now())?;
+    finish_gate(dir, state, verdict, &facts, env).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4888,6 +5287,636 @@ mod launcher_tests {
         // exec, not a nested run: the binary's parent is this test process.
         assert_eq!(lines[2], format!("ppid={}", std::process::id()));
         assert_eq!(lines[3], format!("pwd={}", dir.canonicalize().unwrap().display()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Stage 6b-2, the daemon's start: [`start_update_with`] against the
+/// markers and `update-state.json` (DECISIONS §3, rows «старт»).
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    /// Fresh `<tmp>/em-start-<name>-<pid>`; the test removes it at the end.
+    fn tmpdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("em-start-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn v(s: &str) -> semver::Version {
+        semver::Version::parse(s).unwrap()
+    }
+
+    /// `dir/releases/<v>/echoeye` — what [`switch_current`] needs on disk.
+    fn staged_release(dir: &Path, version: &str) -> semver::Version {
+        let file = dir.join(RELEASES_DIRNAME).join(version).join(RELEASE_BIN_DEFAULT);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"binary").unwrap();
+        v(version)
+    }
+
+    /// A `Pending` document as the daemon that switched `current` leaves
+    /// behind: `target` and `pending` are `new`, `previous` is the old one.
+    fn pending_document(
+        new: &semver::Version,
+        old: Option<semver::Version>,
+        now: u64,
+    ) -> UpdateState {
+        let mut st = UpdateState::new(now);
+        st.state = ReleaseState::Pending;
+        st.target = Some(new.clone());
+        st.pending = Some(PendingMarker {
+            version: new.clone(),
+            since: now,
+        });
+        st.previous = old;
+        st
+    }
+
+    /// [`start_update_with`] is `async` for its callers' sake — nothing
+    /// inside awaits — so a throwaway current-thread runtime polls it once.
+    fn start(dir: &Path, env: &RestartEnv, running: &str, now: u64) -> Result<StartOutcome> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(start_update_with(dir, env, &v(running), now))
+    }
+
+    fn saved(dir: &Path) -> UpdateState {
+        load_update_state(dir).unwrap()
+    }
+
+    #[test]
+    fn start_update_fresh_dir_is_idle_and_saves_state() {
+        let dir = tmpdir("fresh");
+        assert!(!update_state_path(&dir).exists());
+        let out = start(&dir, &RestartEnv::default(), "0.2.0", 1000).unwrap();
+        assert_eq!(out.state, UpdateState::new(1000));
+        assert!(!out.candidate);
+        assert!(update_state_path(&dir).is_file());
+        assert_eq!(saved(&dir), out.state);
+        assert!(!pending_marker_path(&dir).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn start_update_own_marker_keeps_candidate_pending() {
+        let dir = tmpdir("own-marker");
+        let old = staged_release(&dir, "0.2.0");
+        let new = staged_release(&dir, "0.3.0");
+        switch_current(&dir, &old).unwrap();
+        switch_current(&dir, &new).unwrap();
+        save_update_state(&dir, &pending_document(&new, Some(old), 900)).unwrap();
+        write_pending_marker(&dir, &new).unwrap();
+        std::fs::write(attempt_marker_path(&dir), b"1\n").unwrap();
+
+        let out = start(&dir, &RestartEnv::default(), "0.3.0", 1000).unwrap();
+        assert!(out.candidate);
+        assert_eq!(out.state.state, ReleaseState::Pending);
+        assert_eq!(
+            out.state.pending.as_ref().map(|p| p.version.clone()),
+            Some(new.clone())
+        );
+        assert_eq!(read_pending_marker(&dir).unwrap(), Some(new.clone()));
+        assert_eq!(read_attempt(&dir).unwrap(), 1);
+        assert_eq!(saved(&dir), out.state);
+        assert_eq!(out.state.updated_at, 1000);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn start_update_foreign_marker_is_rolled_back_and_clears_markers() {
+        let dir = tmpdir("foreign-marker");
+        let running = staged_release(&dir, "0.2.0");
+        switch_current(&dir, &running).unwrap();
+        let foreign = v("9.9.9");
+        save_update_state(&dir, &pending_document(&foreign, Some(running.clone()), 900)).unwrap();
+        write_pending_marker(&dir, &foreign).unwrap();
+        std::fs::write(attempt_marker_path(&dir), b"2\n").unwrap();
+
+        let out = start(&dir, &RestartEnv::default(), "0.2.0", 1000).unwrap();
+        assert!(!out.candidate);
+        assert_eq!(out.state.state, ReleaseState::RolledBack);
+        assert!(out.state.blocked.contains(&foreign));
+        assert!(out.state.pending.is_none());
+        assert_eq!(
+            out.state.last_attempt.as_ref().map(|a| a.version.clone()),
+            Some(foreign.clone())
+        );
+        assert_eq!(
+            out.state.last_attempt.as_ref().map(|a| a.outcome),
+            Some(AttemptOutcome::RolledBack)
+        );
+        assert!(!pending_marker_path(&dir).exists());
+        assert!(!attempt_marker_path(&dir).exists());
+        assert_eq!(read_pending_marker(&dir).unwrap(), None);
+        assert_eq!(read_attempt(&dir).unwrap(), 0);
+        assert_eq!(saved(&dir).state, ReleaseState::RolledBack);
+        let text = std::fs::read_to_string(update_state_path(&dir)).unwrap();
+        assert!(text.contains("\"rolled-back\""), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn start_update_after_rolling_back_completes_without_marker() {
+        let dir = tmpdir("rolling-back");
+        let old = staged_release(&dir, "0.2.0");
+        let new = staged_release(&dir, "0.3.0");
+        switch_current(&dir, &old).unwrap();
+        switch_current(&dir, &new).unwrap();
+        // What the failed candidate wrote before it went down: `rolling-back`,
+        // `pending` already null, `last_attempt` recorded. The launcher then
+        // put `current` back; no marker is left to remove.
+        switch_current(&dir, &old).unwrap();
+        let mut st = UpdateState::new(900);
+        st.state = ReleaseState::RollingBack;
+        st.target = Some(new.clone());
+        st.previous = Some(old.clone());
+        st.last_attempt = Some(AttemptRecord {
+            version: new.clone(),
+            outcome: AttemptOutcome::RolledBack,
+            reason: "health-гейт не пройден".into(),
+            at: 900,
+        });
+        save_update_state(&dir, &st).unwrap();
+        assert!(read_pending_marker(&dir).unwrap().is_none());
+
+        let out = start(&dir, &RestartEnv::default(), "0.2.0", 1000).unwrap();
+        assert!(!out.candidate);
+        assert_eq!(out.state.state, ReleaseState::RolledBack);
+        assert!(out.state.pending.is_none());
+        assert_eq!(out.state.target, Some(new.clone()));
+        assert_eq!(
+            out.state.last_attempt.as_ref().map(|a| a.version.clone()),
+            Some(new.clone())
+        );
+        assert!(!pending_marker_path(&dir).exists());
+        assert!(!attempt_marker_path(&dir).exists());
+        assert_eq!(saved(&dir), out.state);
+        assert_eq!(out.state.updated_at, 1000);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn start_update_corrupt_state_file_is_error() {
+        let dir = tmpdir("corrupt");
+        std::fs::write(update_state_path(&dir), b"{not json").unwrap();
+        let err = start(&dir, &RestartEnv::default(), "0.2.0", 1000).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("update-state.json"), "{text}");
+        // Nothing was written over the broken file.
+        assert_eq!(std::fs::read(update_state_path(&dir)).unwrap(), b"{not json");
+        assert!(!pending_marker_path(&dir).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Stage 6b-2, the health gate: [`run_health_gate`] against a fake
+/// `/api/health`, [`run_detached`] on stock binaries, and [`finish_gate`]
+/// on a temp dir. No unit manager is touched anywhere.
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use crate::config::{NetworkConfig, NodeEntry};
+    use crate::transport::NodeClient;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// What the daemon's `/api/health` answers for a 0.3.0 candidate.
+    const OK: &str = r#"{"status":"ok","version":"0.3.0","node":"node-1"}"#;
+
+    fn v(s: &str) -> semver::Version {
+        semver::Version::parse(s).unwrap()
+    }
+
+    /// Fake `/api/health` on 127.0.0.1:0 (the cli.rs `spawn_fake_ntfy`
+    /// pattern): answers `code` with `body` verbatim. Returns `host:port`.
+    async fn spawn_fake_health(code: u16, body: &'static str) -> String {
+        let routes = axum::Router::new().route(
+            "/api/health",
+            axum::routing::get(move || async move {
+                (axum::http::StatusCode::from_u16(code).unwrap(), body)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        format!("127.0.0.1:{}", addr.port())
+    }
+
+    /// Gate options for a fake listener: a short window, no alive minimum,
+    /// a fast poll, no gossip item — a test overrides what it needs.
+    fn opts(listen_addr: String) -> GateOptions {
+        let mut o = GateOptions::new(listen_addr);
+        o.health_secs = 2;
+        o.alive_secs = 0;
+        o.poll_ms = 20;
+        o
+    }
+
+    /// A client like the daemon's: any secret, self id 1.
+    fn client() -> NodeClient {
+        NodeClient::new("test-secret".into(), 1)
+    }
+
+    #[tokio::test]
+    async fn health_gate_passes_on_matching_version() {
+        let addr = spawn_fake_health(200, OK).await;
+        let o = opts(addr);
+        assert_eq!(
+            (o.health_secs, o.alive_secs, o.poll_ms),
+            (2, 0, 20)
+        );
+        let defaults = GateOptions::new("127.0.0.1:7000".to_string());
+        assert_eq!(
+            (defaults.health_secs, defaults.alive_secs, defaults.poll_ms),
+            (HEALTH_GATE_SECS, HEALTH_ALIVE_SECS, GATE_POLL_MS)
+        );
+        assert!(defaults.gossip.is_none());
+        let verdict = run_health_gate(&client(), &o, &v("0.3.0"), Instant::now()).await;
+        assert!(verdict.passed, "{}", verdict.reason);
+        assert_eq!(verdict.reason, "");
+    }
+
+    #[tokio::test]
+    async fn health_gate_fails_on_wrong_version() {
+        let addr = spawn_fake_health(200, r#"{"status":"ok","version":"0.2.0"}"#).await;
+        let mut o = opts(addr);
+        // One poll is all the window allows: the answer is already final.
+        o.health_secs = 0;
+        let verdict = run_health_gate(&client(), &o, &v("0.3.0"), Instant::now()).await;
+        assert!(!verdict.passed);
+        assert!(verdict.reason.contains("0.2.0"), "{}", verdict.reason);
+        assert!(verdict.reason.contains("0.3.0"), "{}", verdict.reason);
+        assert!(verdict.reason.contains("version"), "{}", verdict.reason);
+    }
+
+    #[tokio::test]
+    async fn health_gate_fails_when_health_is_down() {
+        let pending = v("0.3.0");
+
+        // 500 with a JSON body that does not claim ok.
+        let addr = spawn_fake_health(500, r#"{"status":"error","version":"0.3.0"}"#).await;
+        let mut o = opts(addr);
+        o.health_secs = 0;
+        let verdict = run_health_gate(&client(), &o, &pending, Instant::now()).await;
+        assert!(!verdict.passed);
+        assert!(verdict.reason.contains("status"), "{}", verdict.reason);
+
+        // 500 with a body that is not JSON: the parse fails, same outcome.
+        let addr = spawn_fake_health(500, "internal error").await;
+        let mut o = opts(addr);
+        o.health_secs = 0;
+        let verdict = run_health_gate(&client(), &o, &pending, Instant::now()).await;
+        assert!(!verdict.passed);
+        assert!(verdict.reason.contains("нет ответа"), "{}", verdict.reason);
+
+        // Nothing listening: connection refused.
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let mut o = opts(format!("127.0.0.1:{port}"));
+        o.health_secs = 0;
+        let verdict = run_health_gate(&client(), &o, &pending, Instant::now()).await;
+        assert!(!verdict.passed);
+        assert!(verdict.reason.contains("нет ответа"), "{}", verdict.reason);
+        assert!(verdict.reason.contains("/api/health"), "{}", verdict.reason);
+    }
+
+    #[tokio::test]
+    async fn health_gate_requires_one_successful_gossip_round() {
+        let addr = spawn_fake_health(200, OK).await;
+        let pending = v("0.3.0");
+        let flag = Arc::new(AtomicBool::new(false));
+        let probe: GossipProbe = {
+            let flag = flag.clone();
+            Arc::new(move || flag.load(Ordering::Relaxed))
+        };
+
+        // No round while the window runs: not passed, and the reason names
+        // gossip — the local item was fine.
+        let mut o = opts(addr.clone());
+        o.health_secs = 0;
+        o.gossip = Some(probe.clone());
+        let verdict = run_health_gate(&client(), &o, &pending, Instant::now()).await;
+        assert!(!verdict.passed);
+        assert!(verdict.reason.contains("gossip"), "{}", verdict.reason);
+        assert!(!verdict.reason.contains("/api/health"), "{}", verdict.reason);
+
+        // A round lands mid-window: passed.
+        let mut o = opts(addr);
+        o.health_secs = 2;
+        o.gossip = Some(probe);
+        let started_at = Instant::now();
+        let flip = flag.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            flip.store(true, Ordering::Relaxed);
+        });
+        let verdict = run_health_gate(&client(), &o, &pending, started_at).await;
+        assert!(verdict.passed, "{}", verdict.reason);
+        assert!(
+            started_at.elapsed() >= Duration::from_millis(150),
+            "{:?}",
+            started_at.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn health_gate_waits_alive_secs() {
+        let addr = spawn_fake_health(200, OK).await;
+        let mut o = opts(addr);
+        o.health_secs = 2;
+        o.alive_secs = 1;
+        let started_at = Instant::now();
+        let verdict = run_health_gate(&client(), &o, &v("0.3.0"), started_at).await;
+        assert!(verdict.passed, "{}", verdict.reason);
+        assert!(
+            started_at.elapsed() >= Duration::from_secs(1),
+            "{:?}",
+            started_at.elapsed()
+        );
+
+        // A window shorter than the alive minimum can never pass: the
+        // reason says what was missing.
+        let addr = spawn_fake_health(200, OK).await;
+        let mut o = opts(addr);
+        o.health_secs = 1;
+        o.alive_secs = 2;
+        let verdict = run_health_gate(&client(), &o, &v("0.3.0"), Instant::now()).await;
+        assert!(!verdict.passed);
+        assert!(verdict.reason.contains("нужно 2"), "{}", verdict.reason);
+    }
+
+    #[tokio::test]
+    async fn health_gate_waits_for_listener_to_come_up() {
+        // Reserve a port, give it back, bring the listener up on it 300 ms
+        // into the gate: the first polls get connection refused.
+        let port = {
+            let reserve = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            reserve.local_addr().unwrap().port()
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let routes = axum::Router::new().route("/api/health", axum::routing::get(|| async { OK }));
+            axum::serve(listener, routes).await.unwrap();
+        });
+        let mut o = opts(format!("127.0.0.1:{port}"));
+        o.health_secs = 2;
+        let started_at = Instant::now();
+        let verdict = run_health_gate(&client(), &o, &v("0.3.0"), started_at).await;
+        assert!(verdict.passed, "{}", verdict.reason);
+        assert!(
+            started_at.elapsed() >= Duration::from_millis(300),
+            "{:?}",
+            started_at.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn health_gate_skips_gossip_without_dialable_peers() {
+        let addr = spawn_fake_health(200, OK).await;
+        let mut o = opts(addr);
+        o.health_secs = 2;
+        o.gossip = None;
+        let verdict = run_health_gate(&client(), &o, &v("0.3.0"), Instant::now()).await;
+        assert!(verdict.passed, "{}", verdict.reason);
+
+        // The predicate behind the skip — the filter `gossip_round` uses.
+        let mut cfg = NetworkConfig::bootstrap("test-secret".into(), "node-1".into());
+        assert!(
+            !crate::transport::has_dialable_peers(&cfg),
+            "a lone node has nobody to dial"
+        );
+        cfg.nodes.push(NodeEntry {
+            id: 2,
+            name: "node-2".into(),
+            public_key: None,
+            address: None,
+            ssh: None,
+        });
+        assert!(
+            !crate::transport::has_dialable_peers(&cfg),
+            "a peer without an address or an ssh dial is not dialable"
+        );
+        cfg.nodes[1].address = Some("10.0.0.2:7000".into());
+        assert!(crate::transport::has_dialable_peers(&cfg));
+        // Self never counts.
+        cfg.nodes[0].address = Some("127.0.0.1:7000".into());
+        cfg.nodes[1].address = None;
+        assert!(
+            !crate::transport::has_dialable_peers(&cfg),
+            "self must not count as a peer"
+        );
+        cfg.nodes[1].address = Some("10.0.0.2:7000".into());
+        // The gossip counter behind the probe: zero from the constructor.
+        let state = crate::transport::NodeState::new(cfg);
+        assert_eq!(state.gossip_ok_rounds.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn run_detached_true_ok_false_err_sleep_timeout() {
+        run_detached("/bin/true", &[], 5).await.unwrap();
+
+        let err = run_detached("/bin/false", &[], 5).await.unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("/bin/false"), "{text}");
+        assert!(text.contains("exit code 1"), "{text}");
+
+        // A program outliving the limit is killed and reported as a timeout.
+        let started_at = Instant::now();
+        let err = run_detached("sleep", &["10"], 1).await.unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("sleep 10"), "{text}");
+        assert!(text.contains("timed out"), "{text}");
+        assert!(started_at.elapsed() < Duration::from_secs(5), "{:?}", started_at.elapsed());
+
+        // A program that cannot start at all.
+        let err = run_detached("/nonexistent/echoeye-no-such-binary", &[], 1)
+            .await
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("/nonexistent/echoeye-no-such-binary"), "{text}");
+    }
+
+    /// Fresh `<tmp>/em-gate-<name>-<pid>`; the test removes it at the end.
+    fn tmpdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("em-gate-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// `dir/releases/<v>/echoeye` — what [`switch_current`] needs on disk.
+    fn staged_release(dir: &Path, version: &str) -> semver::Version {
+        let file = dir.join(RELEASES_DIRNAME).join(version).join(RELEASE_BIN_DEFAULT);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"binary").unwrap();
+        v(version)
+    }
+
+    /// 0.2.0 installed, then 0.3.0 (`previous` = 0.2.0), both markers on
+    /// disk — the picture while the candidate runs its gate.
+    fn candidate_on_disk(dir: &Path) -> (semver::Version, semver::Version) {
+        let old = staged_release(dir, "0.2.0");
+        let new = staged_release(dir, "0.3.0");
+        switch_current(dir, &old).unwrap();
+        switch_current(dir, &new).unwrap();
+        write_pending_marker(dir, &new).unwrap();
+        std::fs::write(attempt_marker_path(dir), b"1\n").unwrap();
+        (old, new)
+    }
+
+    /// The state `start_update_with` hands to the gate: `Pending` for `new`.
+    fn pending_state(new: &semver::Version, old: semver::Version, now: u64) -> UpdateState {
+        let mut st = UpdateState::new(now);
+        st.state = ReleaseState::Pending;
+        st.target = Some(new.clone());
+        st.pending = Some(PendingMarker {
+            version: new.clone(),
+            since: now,
+        });
+        st.previous = Some(old);
+        st
+    }
+
+    fn facts(running: &str, now: u64) -> StepFacts {
+        StepFacts {
+            running: v(running),
+            mode: UpdateMode::default(),
+            now_secs: now,
+            attempt: Some(1),
+            candidate: None,
+            wave_ready: false,
+            wave_reason: String::new(),
+            unit_name_set: true,
+            rollback_available: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_gate_passed_is_healthy_and_clears_markers() {
+        let dir = tmpdir("passed");
+        let (old, new) = candidate_on_disk(&dir);
+        let state = pending_state(&new, old.clone(), 900);
+        let verdict = GateVerdict {
+            passed: true,
+            reason: String::new(),
+        };
+        let outcome = finish_gate(
+            &dir,
+            &state,
+            verdict,
+            &facts("0.3.0", 1000),
+            &RestartEnv::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, GateOutcome::Healthy);
+        assert!(!pending_marker_path(&dir).exists());
+        assert!(!attempt_marker_path(&dir).exists());
+        let saved = load_update_state(&dir).unwrap();
+        assert_eq!(saved.state, ReleaseState::Healthy);
+        assert!(saved.pending.is_none());
+        assert_eq!(
+            saved.last_attempt.as_ref().map(|a| a.outcome),
+            Some(AttemptOutcome::Healthy)
+        );
+        assert_eq!(saved.updated_at, 1000);
+        assert_eq!(current_version(&dir).unwrap(), Some(new.clone()));
+        assert_eq!(previous_version(&dir).unwrap(), Some(old.clone()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn finish_gate_failed_switches_to_previous_and_returns_restart() {
+        let dir = tmpdir("failed-auto");
+        let (old, new) = candidate_on_disk(&dir);
+        let state = pending_state(&new, old.clone(), 900);
+        let verdict = GateVerdict {
+            passed: false,
+            reason: "health-гейт не пройден за 120 с: локальный /api/health: нет ответа".into(),
+        };
+        let env = RestartEnv::from_opt(Some("echoeye.service".into()));
+        let outcome = finish_gate(&dir, &state, verdict, &facts("0.3.0", 1000), &env)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            GateOutcome::RolledBack {
+                action: RestartAction::Requested {
+                    unit: "echoeye.service".into()
+                }
+            }
+        );
+        assert_eq!(current_version(&dir).unwrap(), Some(old.clone()));
+        assert!(!pending_marker_path(&dir).exists());
+        assert!(!attempt_marker_path(&dir).exists());
+        let saved = load_update_state(&dir).unwrap();
+        assert_eq!(saved.state, ReleaseState::RollingBack);
+        assert!(saved.pending.is_none());
+        assert!(saved.blocked.contains(&new));
+        assert!(saved.reason.contains("health-гейт не пройден"), "{}", saved.reason);
+        assert_eq!(
+            saved.last_attempt.as_ref().map(|a| a.outcome),
+            Some(AttemptOutcome::RolledBack)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn finish_gate_failed_without_unit_returns_manual() {
+        let dir = tmpdir("failed-manual");
+        let (old, new) = candidate_on_disk(&dir);
+        let state = pending_state(&new, old.clone(), 900);
+        let verdict = GateVerdict {
+            passed: false,
+            reason: "health-гейт не пройден за 120 с: нет успешного gossip-раунда".into(),
+        };
+        let env = RestartEnv::from_opt(None);
+        let outcome = finish_gate(&dir, &state, verdict, &facts("0.3.0", 1000), &env)
+            .await
+            .unwrap();
+        match outcome {
+            GateOutcome::RolledBack {
+                action: RestartAction::Manual { command },
+            } => {
+                assert!(command.contains("0.2.0"), "{command}");
+                assert!(command.contains("EM_UNIT_NAME"), "{command}");
+            }
+            other => panic!("expected RolledBack/Manual, got {other:?}"),
+        }
+        assert_eq!(current_version(&dir).unwrap(), Some(old.clone()));
+        assert!(!pending_marker_path(&dir).exists());
+        assert!(!attempt_marker_path(&dir).exists());
+        assert_eq!(
+            load_update_state(&dir).unwrap().state,
+            ReleaseState::RollingBack
+        );
+
+        // Anything but `Pending` is refused before the disk is touched.
+        let err = finish_gate(
+            &dir,
+            &UpdateState::new(0),
+            GateVerdict {
+                passed: true,
+                reason: String::new(),
+            },
+            &facts("0.3.0", 1000),
+            &env,
+        )
+        .await
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("HealthGate"), "{text}");
+        assert_eq!(current_version(&dir).unwrap(), Some(old.clone()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

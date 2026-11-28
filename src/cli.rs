@@ -214,6 +214,125 @@ pub async fn run(dir: &str) -> Result<()> {
         }
     }
 
+    // Binary releases (stage 6b-2): the start half of the update state
+    // machine — read the markers, feed `Started`, save the state — and,
+    // when THIS process is the candidate (state `Pending` under its own
+    // live marker), the health gate. A broken `update-state.json` must not
+    // take the monitoring down: the error is logged and the daemon runs on
+    // without the gate. The gate task is spawned before `serve` on
+    // purpose: its first polls fail until the listener is up, which is one
+    // of the items it waits for; the gossip item counts rounds since the
+    // base read right here.
+    let restart_env = crate::release::RestartEnv::from_env();
+    match crate::release::start_update(dir_path, &restart_env).await {
+        Ok(start) if !start.candidate => {
+            tracing::info!(
+                state = start.state.state.as_str(),
+                "update: start processed"
+            );
+        }
+        Ok(start) => match start.state.pending.as_ref().map(|p| p.version.clone()) {
+            None => {
+                tracing::error!("update: state Pending without a version, health gate skipped");
+            }
+            Some(pending) => {
+                let gossip: Option<crate::release::GossipProbe> =
+                    if transport::has_dialable_peers(&cfg) {
+                        let counter = state.clone();
+                        let base = counter
+                            .gossip_ok_rounds
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        let probe: crate::release::GossipProbe = Arc::new(move || {
+                            counter
+                                .gossip_ok_rounds
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                                > base
+                        });
+                        Some(probe)
+                    } else {
+                        None
+                    };
+                let opts = crate::release::GateOptions {
+                    gossip,
+                    ..crate::release::GateOptions::new(format!("127.0.0.1:{}", cfg.net.listen_port))
+                };
+                let client = NodeClient::new(
+                    Arc::from(cfg.auth.network_secret.as_str()),
+                    cfg.self_id,
+                );
+                let started_at = std::time::Instant::now();
+                let dir_owned = dir_path.to_path_buf();
+                let env_owned = restart_env.clone();
+                tokio::spawn(async move {
+                    let verdict = crate::release::run_health_gate(
+                        &client,
+                        &opts,
+                        &pending,
+                        started_at,
+                    )
+                    .await;
+                    if verdict.passed {
+                        tracing::info!(
+                            version = %pending,
+                            elapsed_secs = started_at.elapsed().as_secs(),
+                            "update: health gate passed"
+                        );
+                    } else {
+                        tracing::warn!(
+                            version = %pending,
+                            reason = %verdict.reason,
+                            "update: health gate failed"
+                        );
+                    }
+                    let outcome = crate::release::finish_gate_now(
+                        &dir_owned,
+                        &start.state,
+                        verdict,
+                        &env_owned,
+                    )
+                    .await;
+                    match outcome {
+                        Ok(crate::release::GateOutcome::Healthy) => {
+                            tracing::info!(version = %pending, "update: candidate is healthy");
+                        }
+                        Ok(crate::release::GateOutcome::RolledBack {
+                            action: crate::release::RestartAction::Requested { unit },
+                        }) => {
+                            if let Err(e) = crate::release::restart_unit(&unit).await {
+                                tracing::error!(
+                                    unit = %unit,
+                                    error = %format!("{e:#}"),
+                                    "update: unit restart failed, running on until the next restart"
+                                );
+                            }
+                        }
+                        Ok(crate::release::GateOutcome::RolledBack {
+                            action: crate::release::RestartAction::Manual { command },
+                        }) => {
+                            tracing::error!(
+                                command = %command,
+                                "update: rolled back to previous, exiting with code 1"
+                            );
+                            std::process::exit(1);
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                error = %format!("{e:#}"),
+                                "update: finishing the health gate failed"
+                            );
+                        }
+                    }
+                });
+            }
+        },
+        Err(e) => {
+            tracing::error!(
+                error = %format!("{e:#}"),
+                "update: start failed, running without the health gate"
+            );
+        }
+    }
+
     transport::serve(state, &cfg.net.listen_host, cfg.net.listen_port).await
 }
 
