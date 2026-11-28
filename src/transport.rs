@@ -601,6 +601,20 @@ pub async fn gossip_round(state: &NodeState, client: &NodeClient) -> Vec<(u32, O
         }
 
         match outcome {
+            // Identity check: the reply must come from the node we DIALED.
+            // A stale `address` (e.g. a loopback entry copied from another
+            // node's config, or an entry that resolves to ourselves) can
+            // land this request on a different node — merging that answer
+            // would stamp fresh liveness evidence onto the intended peer id
+            // and replicate it mesh-wide. Such a round counts as a miss.
+            Some((reply, _)) if reply.from != peer_id => {
+                tracing::warn!(
+                    peer = peer_id,
+                    got = reply.from,
+                    "gossip reply from an unexpected node id; ignored (stale address?)"
+                );
+                out.push((peer_id, None));
+            }
             Some((reply, ms)) => {
                 merge_into(&state.cfg, &reply);
                 merge_probes(&state.probes, &reply.probes);
@@ -643,6 +657,8 @@ pub fn spawn_gossip_loop(state: Arc<NodeState>) -> tokio::task::JoinHandle<()> {
         )
     };
     let t_dead_ms = crate::elector::t_dead_for(interval);
+    // M6-e: the quiet list is read once, like the interval and the secret.
+    let quiet: Arc<[u32]> = state.cfg.read().unwrap().net.quiet_nodes.clone().into();
     tokio::spawn(async move {
         let secret: Arc<str> = secret.as_str().into();
         let client = NodeClient::new(secret, self_id);
@@ -673,13 +689,14 @@ pub fn spawn_gossip_loop(state: Arc<NodeState>) -> tokio::task::JoinHandle<()> {
                 };
                 let evidence = state.evidence.read().unwrap().clone();
                 let mut recorder = state.events.lock().unwrap();
-                crate::events::observe_liveness(
+                crate::events::observe_liveness_except(
                     &mut recorder,
                     self_id,
                     &node_ids,
                     &evidence,
                     now_ms,
                     t_dead_ms,
+                    &quiet,
                 );
             }
             let desired = {
@@ -763,6 +780,7 @@ async fn health(State(state): State<Arc<NodeState>>) -> Json<serde_json::Value> 
     });
     Json(json!({
         "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
         "node": g.self_name,
         "revision": g.revision,
         "parent": parent,
@@ -1036,8 +1054,14 @@ pub fn router(state: Arc<NodeState>) -> Router {
         .merge(crate::webui::router(state))
 }
 
-pub async fn serve(state: Arc<NodeState>, port: u16) -> anyhow::Result<()> {
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+/// Bind the mesh listener (the web UI's `/ui` routes ride on it too).
+/// `host` is `[net] listen_host` — `0.0.0.0` (the historical default) or a
+/// specific interface, e.g. `127.0.0.1` for a dial-out-only node.
+pub async fn serve(state: Arc<NodeState>, host: &str, port: u16) -> anyhow::Result<()> {
+    let ip: std::net::IpAddr = host.parse().map_err(|_| {
+        anyhow::anyhow!("invalid [net] listen_host {host:?}: expected an IP address")
+    })?;
+    let addr = SocketAddr::new(ip, port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "listening");
     axum::serve(listener, router(state)).await?;
@@ -2049,18 +2073,38 @@ mod tests {
     // ---------- M2.5 parent election ----------
 
     fn wire_pair(state_a: &Arc<NodeState>, state_b: &Arc<NodeState>, port_a: u16, port_b: u16) {
-        let mut g = state_a.cfg.write().unwrap();
-        g.nodes.push(NodeEntry {
-            id: 2,
-            name: "node-2".into(),
-            public_key: None,
-            address: Some(format!("127.0.0.1:{port_b}")), ssh: None,
-        });
-        g.recompute_hash();
+        wire_pair_ids(state_a, 1, "node-1", state_b, 2, "node-2", port_a, port_b);
+    }
+
+    /// Push each side's entry for the other: A gets `id_b` at `port_b`,
+    /// B gets `id_a` at `port_a`. The ids MUST match the peers' real
+    /// `self_id` — gossip replies are identity-checked (`gossip_round`),
+    /// so an entry that points at a node with another id is a permanent
+    /// miss (and used to be silent false evidence).
+    fn wire_pair_ids(
+        state_a: &Arc<NodeState>,
+        id_a: u32,
+        name_a: &str,
+        state_b: &Arc<NodeState>,
+        id_b: u32,
+        name_b: &str,
+        port_a: u16,
+        port_b: u16,
+    ) {
+        {
+            let mut g = state_a.cfg.write().unwrap();
+            g.nodes.push(NodeEntry {
+                id: id_b,
+                name: name_b.into(),
+                public_key: None,
+                address: Some(format!("127.0.0.1:{port_b}")), ssh: None,
+            });
+            g.recompute_hash();
+        }
         let mut g = state_b.cfg.write().unwrap();
         g.nodes.push(NodeEntry {
-            id: 1,
-            name: "node-1".into(),
+            id: id_a,
+            name: name_a.into(),
             public_key: None,
             address: Some(format!("127.0.0.1:{port_a}")), ssh: None,
         });
@@ -2128,7 +2172,7 @@ mod tests {
         let p2 = spawn_node_router(&s2).await;
         let p3 = spawn_node_router(&s3).await;
         wire_pair(&s1, &s2, p1, p2);
-        wire_pair(&s1, &s3, p1, p3);
+        wire_pair_ids(&s1, 1, "node-1", &s3, 3, "node-3", p1, p3);
 
         let c1 = NodeClient::new("s".into(), 1);
         assert!(gossip_round(&s1, &c1).await.iter().all(|(_, l)| l.is_some()));
@@ -2206,6 +2250,52 @@ mod tests {
         assert_eq!(strip_scheme("  http://h:1  "), "h:1");
         // untouched when no scheme: a domain address passes through verbatim
         assert_eq!(strip_scheme("docs.example.internal:8687"), "docs.example.internal:8687");
+    }
+
+    /// A stale/wrong `address` (pointing at a DIFFERENT node, or at
+    /// ourselves via a copied loopback entry) must not mint liveness
+    /// evidence for the intended peer: the reply's `from` is checked and
+    /// the round counts as a miss. Nothing from the stranger is merged.
+    #[tokio::test]
+    async fn reply_from_wrong_node_is_not_evidence() {
+        let mut cfg_a = NetworkConfig::bootstrap("test-secret".into(), "node-1".into());
+        let mut cfg_b = NetworkConfig::bootstrap("test-secret".into(), "node-2".into());
+        cfg_b.self_id = 2;
+        cfg_b.nodes[0].id = 2;
+        cfg_a.recompute_hash();
+        cfg_b.recompute_hash();
+
+        let state_a = Arc::new(NodeState::new(cfg_a));
+        let state_b = Arc::new(NodeState::new(cfg_b));
+        let lb = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_b = lb.local_addr().unwrap().port();
+        let sb = state_b.clone();
+        tokio::spawn(async move { axum::serve(lb, router(sb)).await.unwrap() });
+
+        // A believes node 3 lives at node 2's address.
+        {
+            let mut g = state_a.cfg.write().unwrap();
+            g.nodes.push(NodeEntry {
+                id: 3,
+                name: "node-3".into(),
+                public_key: None,
+                address: Some(format!("127.0.0.1:{port_b}")),
+                ssh: None,
+            });
+            g.recompute_hash();
+        }
+
+        let res = gossip_round(&state_a, &NodeClient::new("test-secret".into(), 1)).await;
+        assert_eq!(res, vec![(3, None)], "a wrong answerer is a miss");
+        assert!(
+            state_a.evidence.read().unwrap().get(&3).is_none(),
+            "no liveness evidence for a peer that did not answer"
+        );
+        assert_eq!(
+            state_a.cfg.read().unwrap().nodes.len(),
+            2,
+            "the stranger's config view was not merged"
+        );
     }
 
     #[tokio::test]
@@ -2394,7 +2484,11 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let state_b = Arc::new(NodeState::new(NetworkConfig::bootstrap("test-secret".into(), "node-2".into())));
+        let mut cfg_b = NetworkConfig::bootstrap("test-secret".into(), "node-2".into());
+        cfg_b.self_id = 2;
+        cfg_b.nodes[0].id = 2;
+        cfg_b.recompute_hash();
+        let state_b = Arc::new(NodeState::new(cfg_b));
         rt_b.spawn(async move {
             axum::serve(lb, router(state_b)).await.unwrap();
         });

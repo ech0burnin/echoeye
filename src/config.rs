@@ -95,6 +95,23 @@ pub struct NetSection {
     /// `net` knobs: local-node runtime tuning, NEVER part of the admin hash.
     #[serde(default = "default_flap_fail_threshold")]
     pub flap_fail_threshold: u32,
+    /// M6-e: interface the mesh + web UI listener binds to. Default
+    /// `0.0.0.0` = every interface (the behavior of every binary before
+    /// this knob; required for any node that others dial). A node that
+    /// only DIALS OUT — behind NAT, roaming, e.g. a laptop — sets
+    /// `"127.0.0.1"`: nothing listens on Wi-Fi/ethernet, the dashboard
+    /// stays loopback-only, and no firewall rule is needed.
+    #[serde(default = "default_listen_host", skip_serializing_if = "is_default_listen_host")]
+    pub listen_host: String,
+    /// M6-e: node ids that never become `node:<id>` events on THIS node —
+    /// no history lines, no pushes. For nodes whose coming and going is
+    /// routine (a laptop that sleeps several times a day), so that
+    /// sleep/wake cycles do not spam the event log and the phone. The
+    /// nodes table still shows their live/dead state; only the event
+    /// stream skips them. Local knob like the rest of `[net]`: put the id
+    /// on every node that logs or pushes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quiet_nodes: Vec<u32>,
 }
 
 fn default_listen_port() -> u16 {
@@ -115,6 +132,20 @@ fn default_docker_check_interval() -> u64 {
 
 fn default_flap_fail_threshold() -> u32 {
     DEFAULT_FLAP_FAIL_THRESHOLD
+}
+
+/// M6-e: interface the mesh/UI listener binds. `0.0.0.0` = every
+/// interface — the behavior of every echoeye binary before this knob,
+/// and what any node that others dial still needs.
+fn default_listen_host() -> String {
+    "0.0.0.0".to_string()
+}
+
+/// The default host is not written back: configs persisted by this
+/// binary stay byte-compatible with older ones (a rollback never trips
+/// over `deny_unknown_fields`).
+fn is_default_listen_host(host: &str) -> bool {
+    host == "0.0.0.0"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -272,6 +303,8 @@ impl NetworkConfig {
                 ssh_check_interval_secs: DEFAULT_SSH_CHECK_INTERVAL_SECS,
                 docker_check_interval_secs: DEFAULT_DOCKER_CHECK_INTERVAL_SECS,
                 flap_fail_threshold: DEFAULT_FLAP_FAIL_THRESHOLD,
+                listen_host: default_listen_host(),
+                quiet_nodes: Vec::new(),
             },
             auth: AuthSection { network_secret },
             nodes: vec![NodeEntry {
@@ -1067,5 +1100,62 @@ network_secret = "s"
         c.recompute_hash();
         assert_eq!(a.content_hash, b.content_hash, "net fields must not affect the admin hash");
         assert_eq!(a.content_hash, c.content_hash, "monitors off must not affect the admin hash");
+    }
+}
+
+#[cfg(test)]
+mod m6e_tests {
+    use super::*;
+
+    /// A pre-knob config (no `listen_host`, no `quiet_nodes`) must load
+    /// with the legacy behavior and stay byte-compatible on save; the
+    /// knobs themselves round-trip.
+    #[test]
+    fn net_listen_knobs_default_to_legacy_behavior() {
+        let cfg: NetworkConfig = toml::from_str(
+            r#"
+revision = 1
+content-hash = ""
+self_id = 1
+self_name = "n1"
+[net]
+listen_port = 8686
+[auth]
+network_secret = "s"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.net.listen_host, "0.0.0.0", "old configs keep binding every interface");
+        assert!(cfg.net.quiet_nodes.is_empty());
+        let out = toml::to_string(&cfg).unwrap();
+        assert!(!out.contains("listen_host"), "the default host is not written back");
+        assert!(!out.contains("quiet_nodes"), "an empty ignore list is not written back");
+
+        let cfg2: NetworkConfig = toml::from_str(
+            r#"
+revision = 1
+content-hash = ""
+self_id = 5
+self_name = "laptop"
+[net]
+listen_port = 8686
+listen_host = "127.0.0.1"
+quiet_nodes = [5]
+[auth]
+network_secret = "s"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg2.net.listen_host, "127.0.0.1");
+        assert_eq!(cfg2.net.quiet_nodes, vec![5]);
+
+        // The admin hash ignores both knobs, like the rest of [net].
+        let mut a = NetworkConfig::bootstrap("s".into(), "n".into());
+        let mut b = a.clone();
+        b.net.listen_host = "127.0.0.1".into();
+        b.net.quiet_nodes = vec![5];
+        a.recompute_hash();
+        b.recompute_hash();
+        assert_eq!(a.content_hash, b.content_hash, "listen knobs must not affect the admin hash");
     }
 }

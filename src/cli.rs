@@ -174,15 +174,28 @@ pub async fn run(dir: &str) -> Result<()> {
     // busy) only warns: monitoring outranks the dashboard.
     {
         let listen = cfg.webui_listen().to_string();
-        let st = state.clone();
-        tokio::spawn(async move {
-            if let Err(e) = crate::webui::serve(st, &listen).await {
-                tracing::warn!(error = %e, "webui listener stopped");
-            }
-        });
+        // The /ui routes live on the mesh listener (0.0.0.0:<listen_port>)
+        // anyway, so a dedicated listener on the SAME port can only lose
+        // the bind (a wildcard listener blocks a second bind on that port
+        // even for loopback — EADDRINUSE). Skip it up front instead of
+        // logging a misleading "listener stopped" on every start.
+        let ui_port = listen.rsplit(':').next().and_then(|p| p.parse::<u16>().ok());
+        if ui_port == Some(cfg.net.listen_port) {
+            tracing::info!(
+                %listen,
+                "webui: dedicated listener skipped (same port as the mesh; /ui is served on the mesh listener)"
+            );
+        } else {
+            let st = state.clone();
+            tokio::spawn(async move {
+                if let Err(e) = crate::webui::serve(st, &listen).await {
+                    tracing::warn!(error = %e, "webui listener stopped");
+                }
+            });
+        }
     }
 
-    transport::serve(state, cfg.net.listen_port).await
+    transport::serve(state, &cfg.net.listen_host, cfg.net.listen_port).await
 }
 
 // ---------- M6-c: check-engine restart handle ----------

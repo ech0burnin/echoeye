@@ -347,10 +347,32 @@ pub fn observe_liveness(
     now_ms: u64,
     t_dead_ms: u64,
 ) {
+    observe_liveness_except(recorder, self_id, known_nodes, evidence, now_ms, t_dead_ms, &[]);
+}
+
+/// [`observe_liveness`] with a local ignore list (`[net] quiet_nodes`):
+/// ids in `quiet` produce NO `node:<id>` events at all — neither history
+/// lines nor pushes. For nodes whose coming and going is routine (a
+/// laptop that sleeps several times a day): the nodes table still shows
+/// their live/dead state, only the event stream skips them.
+#[allow(clippy::too_many_arguments)]
+pub fn observe_liveness_except(
+    recorder: &mut EventRecorder,
+    self_id: u32,
+    known_nodes: &[u32],
+    evidence: &HashMap<u32, u64>,
+    now_ms: u64,
+    t_dead_ms: u64,
+    quiet: &[u32],
+) {
     // Deterministic order regardless of config order: observation streams
     // feed a state machine, and unstable ordering would make behavior
     // (and tests) depend on HashMap/config luck.
-    let mut ids: Vec<u32> = known_nodes.iter().copied().filter(|id| *id != self_id).collect();
+    let mut ids: Vec<u32> = known_nodes
+        .iter()
+        .copied()
+        .filter(|id| *id != self_id && !quiet.contains(id))
+        .collect();
     ids.sort_unstable();
     ids.dedup();
     for id in ids {
@@ -708,5 +730,41 @@ mod tests {
         assert!(r.tracker.states.contains_key("node:2"));
         // Node 2, one stale round: still just a streak, no event.
         assert_eq!(r.tracker.states["node:2"].fails, 1);
+    }
+}
+
+#[cfg(test)]
+mod m6e_tests {
+    use super::*;
+
+    /// `[net] quiet_nodes`: a quiet id never enters the tracker, so its
+    /// sleep/wake cycles yield no events; its peers are unaffected.
+    #[test]
+    fn quiet_nodes_never_become_events() {
+        let mut r = EventRecorder::new(1);
+        let mut rx = r.subscribe();
+        let mut evidence = HashMap::new();
+        evidence.insert(2, 1_000); // node 2: goes stale below
+        evidence.insert(5, 1_000); // node 5 (quiet laptop): same staleness
+        // Fresh: node 2 gets a baseline, the laptop never enters.
+        observe_liveness_except(&mut r, 1, &[1, 2, 5], &evidence, 2_000, 3_000, &[5]);
+        assert!(r.tracker.states.contains_key("node:2"));
+        assert!(!r.tracker.states.contains_key("node:5"));
+        // Both go stale: node 2 reports DOWN, the laptop stays silent.
+        let mut events = Vec::new();
+        for now in [4_200u64, 4_300, 4_400, 10_000, 20_000] {
+            observe_liveness_except(&mut r, 1, &[1, 2, 5], &evidence, now, 3_000, &[5]);
+        }
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            events.iter().all(|e| e.target != "node:5"),
+            "the quiet id emitted nothing"
+        );
+        assert!(
+            events.iter().any(|e| e.target == "node:2"),
+            "the loud peer still reports"
+        );
     }
 }
