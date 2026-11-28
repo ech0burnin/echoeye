@@ -286,6 +286,9 @@ pub async fn run(dir: &str) -> Result<()> {
                 let started_at = std::time::Instant::now();
                 let dir_owned = dir_path.to_path_buf();
                 let env_owned = restart_env.clone();
+                // Stage 8b: the gate's verdict is a release event (DECISIONS
+                // §8), written by the verdict — whatever comes next.
+                let events = state.events.clone();
                 tokio::spawn(async move {
                     let verdict = crate::release::run_health_gate(
                         &client,
@@ -305,6 +308,18 @@ pub async fn run(dir: &str) -> Result<()> {
                             version = %pending,
                             reason = %verdict.reason,
                             "update: health gate failed"
+                        );
+                    }
+                    // Stage 8b: by the VERDICT, not by the outcome of
+                    // finishing the gate; the guard dies before any await.
+                    {
+                        let mut rec = events.lock().unwrap();
+                        crate::release::record_gate_verdict(
+                            &mut rec,
+                            &pending,
+                            verdict.passed,
+                            &verdict.reason,
+                            crate::checks::chrono_pseudo::Ts::now().unix_ms(),
                         );
                     }
                     let outcome = crate::release::finish_gate_now(

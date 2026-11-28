@@ -51,7 +51,9 @@ pub enum EventChange {
 
 /// One confirmed state transition of one target, as observed by THIS node.
 /// Target naming convention (see M3.7-b wiring): `site:<check_id>`,
-/// `ssh:<from>-><to>`, `node:<id>`, `unit:<name>`.
+/// `ssh:<from>-><to>`, `node:<id>`, `unit:<name>`; binary releases use
+/// `release:<version>` (written via [`EventRecorder::record_confirmed`],
+/// bypassing the flap tracker — the verdict is already confirmed).
 ///
 /// `detail` is an optional human hint (e.g. the ssh failure reason or the
 /// HTTP status); it serializes as `null` when unknown — the key is always
@@ -301,6 +303,34 @@ impl EventRecorder {
         detail: Option<&str>,
     ) -> Option<Event> {
         let ev = self.tracker.observe(target, ok, at_ms, detail)?;
+        Some(self.emit(ev))
+    }
+
+    /// Write ONE already confirmed transition. Sinks are exactly those of
+    /// [`Self::observe`] — events.jsonl (when a log is attached), the
+    /// daemon log (warn for `Down`, info for `Recovered`), every open
+    /// subscriber — but `FlapTracker` is not consulted: the verdict was
+    /// confirmed elsewhere (the update state machine for blocked/failed,
+    /// the health gate for a rollback). Every call is exactly one event:
+    /// suppressing repeats is the CALLER's responsibility, not the recorder's.
+    pub fn record_confirmed(
+        &mut self,
+        target: &str,
+        change: EventChange,
+        at_ms: u64,
+        detail: Option<&str>,
+    ) -> Event {
+        self.emit(Event {
+            at_ms,
+            target: target.to_string(),
+            change,
+            detail: detail.map(str::to_string),
+        })
+    }
+
+    /// Sinks shared by `observe` (tracker-confirmed) and `record_confirmed`
+    /// (confirmed elsewhere): file log, daemon log, subscriber fan-out.
+    fn emit(&mut self, ev: Event) -> Event {
         if let Some(log) = &self.log {
             log.append(&ev);
         }
@@ -324,7 +354,7 @@ impl EventRecorder {
         // dropped its receiver): prune it silently — monitoring must
         // outlive its notifiers.
         self.subscribers.retain(|tx| tx.send(ev.clone()).is_ok());
-        Some(ev)
+        ev
     }
 }
 
@@ -648,6 +678,57 @@ mod tests {
         // Baselines of new targets are not delivered either.
         r.observe("site:z", true, 5, None);
         assert!(rx.try_recv().is_err());
+    }
+
+    // ---- Stage 8b: release events written already confirmed ----
+
+    /// Every `record_confirmed` call is one event reaching every sink of
+    /// `observe` (file, subscribers) — repeats included, no tracker in the
+    /// way: the caller owns the suppression.
+    #[test]
+    fn record_confirmed_bypasses_tracker_and_reaches_sinks() {
+        let d = tmp("record-confirmed");
+        let mut r = EventRecorder::new(3);
+        r.set_log(d.join("events.jsonl"));
+        let mut rx = r.subscribe();
+        let first = r.record_confirmed(
+            "release:0.3.0",
+            EventChange::Down,
+            1,
+            Some("нет источника: никто не имеет 0.3.0"),
+        );
+        let second = r.record_confirmed("release:0.3.0", EventChange::Down, 2, None);
+        let third = r.record_confirmed("release:0.3.0", EventChange::Recovered, 3, None);
+        assert_eq!(
+            (first.change, second.change, third.change),
+            (EventChange::Down, EventChange::Down, EventChange::Recovered)
+        );
+        assert_eq!((first.target.as_str(), first.at_ms), ("release:0.3.0", 1));
+        assert!(first.detail.is_some());
+        // The subscriber gets all three, in order, verbatim — and nothing more.
+        assert_eq!(rx.try_recv().unwrap(), first);
+        assert_eq!(rx.try_recv().unwrap(), second);
+        assert_eq!(rx.try_recv().unwrap(), third);
+        assert!(rx.try_recv().is_err(), "exactly three events");
+        // The file sink gets the same three lines, the first one intact.
+        let raw = std::fs::read_to_string(d.join("events.jsonl")).unwrap();
+        assert_eq!(raw.lines().count(), 3);
+        let head = raw.lines().next().unwrap();
+        assert!(head.contains("\"target\":\"release:0.3.0\""), "{head}");
+        assert!(head.contains("\"change\":\"down\""), "{head}");
+    }
+
+    /// A confirmed record tells the flap tracker nothing: the target's own
+    /// streak still has to reach the threshold on its own.
+    #[test]
+    fn record_confirmed_leaves_the_flap_tracker_alone() {
+        let mut r = EventRecorder::new(3);
+        r.record_confirmed("site:x", EventChange::Down, 1, Some("confirmed elsewhere"));
+        assert_eq!(r.observe("site:x", false, 2, None), None, "baseline #1");
+        assert_eq!(r.observe("site:x", false, 3, None), None, "fail #2");
+        let ev = r.observe("site:x", false, 4, None).expect("fail #3 confirms");
+        assert_eq!((ev.target.as_str(), ev.change), ("site:x", EventChange::Down));
+        assert_eq!(ev.detail, None);
     }
 
     #[test]

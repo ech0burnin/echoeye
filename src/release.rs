@@ -2721,18 +2721,20 @@ fn tick_facts(
     })
 }
 
-/// Candidate sources of `target`: every OTHER node of `cfg.nodes` that can
+/// Candidate sources of `target`: the OTHER nodes of `cfg.nodes` that can
 /// be dialled at all (an address or an ssh dial — a node with neither is
-/// no source, exactly as in `gossip_round`), minus the ones marked bad
+/// no source, exactly as in `gossip_round`) AND whose `relstat.have` lists
+/// `target` (DECISIONS §7, stage 8b): `peers` has an entry whose `node` is
+/// the node's decimal id and whose `have` contains the version. A
+/// neighbour without a `relstat` entry, or with a `have` without the
+/// target, is no source; an entry about a node missing from `cfg.nodes`
+/// (or not dialable) is no source either. Then minus the ones marked bad
 /// until `now_secs`, ordered by `order_release_sources`. `seen_at_ms` is
-/// the gossip evidence table, `is_parent` — `state.parent`. DECISIONS §7
-/// narrows the list to the peers whose `relstat.have` lists the version;
-/// `PeerRelstat` carries no `have` yet, so `_target`/`_peers` stay in the
-/// signature for stage 8 to fill that rule in.
+/// the gossip evidence table, `is_parent` — `state.parent`.
 pub fn release_sources(
     state: &crate::transport::NodeState,
-    _target: &semver::Version,
-    _peers: &[PeerRelstat],
+    target: &semver::Version,
+    peers: &[PeerRelstat],
     bad: &std::collections::HashMap<u32, u64>,
     now_secs: u64,
 ) -> Vec<crate::transport::ReleaseSource> {
@@ -2752,6 +2754,11 @@ pub fn release_sources(
     let sources: Vec<crate::transport::ReleaseSource> = nodes
         .into_iter()
         .filter(|(id, _, _)| !bad.get(id).is_some_and(|until| *until > now_secs))
+        .filter(|(id, _, _)| {
+            peers
+                .iter()
+                .any(|p| p.node == id.to_string() && p.have.contains(target))
+        })
         .map(|(id, address, ssh)| crate::transport::ReleaseSource {
             id,
             address,
@@ -2778,6 +2785,65 @@ pub struct TickOutcome {
     /// The restart this tick asked for (`staged` → `pending`, or the
     /// marker repair of a `pending` state); `None` — no switch happened.
     pub restart: Option<RestartAction>,
+}
+
+/// The event target of a binary release: `release:<version>` (DECISIONS §8;
+/// the convention is documented on [`crate::events::Event`]).
+pub fn release_event_target(version: &semver::Version) -> String {
+    format!("release:{version}")
+}
+
+/// Turn one tick into release events (DECISIONS §8): a `Down` for
+/// `release:<target>` is written if and only if the tick had a target,
+/// started outside the class {`blocked`, `failed`} and ended inside it;
+/// `detail` is the tick's `reason` when non-empty. Moves inside the class
+/// and exits from it are not events (from `failed` the machine goes to
+/// `blocked` on the next tick — a local blacklist, not a new failure); the
+/// loop never writes `Recovered` (that is the health gate's verdict).
+pub fn record_tick_events(
+    recorder: &mut crate::events::EventRecorder,
+    outcome: &TickOutcome,
+    at_ms: u64,
+) {
+    let Some(target) = outcome.target.as_ref() else {
+        return;
+    };
+    if matches!(outcome.before, ReleaseState::Blocked | ReleaseState::Failed)
+        || !matches!(outcome.after, ReleaseState::Blocked | ReleaseState::Failed)
+    {
+        return;
+    }
+    let detail = (!outcome.reason.is_empty()).then_some(outcome.reason.as_str());
+    recorder.record_confirmed(
+        &release_event_target(target),
+        crate::events::EventChange::Down,
+        at_ms,
+        detail,
+    );
+}
+
+/// Turn the health gate's verdict into a release event (DECISIONS §8):
+/// passed → `Recovered` without detail; failed → `Down` with
+/// `rolled back: <reason>` (just `rolled back` for an empty reason).
+/// Written by the VERDICT, not by the outcome of finishing the gate.
+pub fn record_gate_verdict(
+    recorder: &mut crate::events::EventRecorder,
+    version: &semver::Version,
+    passed: bool,
+    reason: &str,
+    at_ms: u64,
+) {
+    let (change, detail) = if passed {
+        (crate::events::EventChange::Recovered, None)
+    } else {
+        let detail = if reason.is_empty() {
+            "rolled back".to_string()
+        } else {
+            format!("rolled back: {reason}")
+        };
+        (crate::events::EventChange::Down, Some(detail))
+    };
+    recorder.record_confirmed(&release_event_target(version), change, at_ms, detail.as_deref());
 }
 
 /// The update loop's memory between ticks: the wave gate's soak timer (one
@@ -2924,6 +2990,18 @@ impl UpdateLoop {
         }
     }
 
+    /// [`Self::tick_inner`] plus the release event of its outcome: the
+    /// event is written after the whole tick, from the facts (the states
+    /// before and after it), never inside the state machine; no `.await`
+    /// while the recorder is locked.
+    pub async fn tick(&mut self) -> Result<TickOutcome> {
+        let outcome = self.tick_inner().await?;
+        let at_ms = crate::checks::chrono_pseudo::Ts::now().unix_ms();
+        let mut recorder = self.state.events.lock().unwrap();
+        record_tick_events(&mut recorder, &outcome, at_ms);
+        Ok(outcome)
+    }
+
     /// One tick, in order: the state file (re-read on every tick), then
     /// by state — `pending` from disk is only self-checked (the marker is
     /// repaired when missing; no machine step, no write, decision (ж)),
@@ -2934,7 +3012,7 @@ impl UpdateLoop {
     /// and only `downloading` goes on to the jitter check and the
     /// download round. A state without a persist dir skips; an unreadable
     /// state file is an error log and a skip, never a write over it.
-    pub async fn tick(&mut self) -> Result<TickOutcome> {
+    pub async fn tick_inner(&mut self) -> Result<TickOutcome> {
         let Some(dir) = self.dir() else {
             return Ok(Self::skipped(ReleaseState::Idle, "нет persist-каталога: тик пропущен"));
         };
@@ -7791,10 +7869,30 @@ mod loop_tests {
             "the stand's announce verifies and is stored"
         );
         state.set_update_config(cfg_update);
+        // Stage 8b: by default every source of the stand has the target in
+        // its `relstat.have` (wave 0 — no effect on the wave gate), so the
+        // download stands pick their sources as before; a test that needs
+        // another list overrides `opts.peers` after `updater`.
+        let peers: Vec<PeerRelstat> = sources
+            .iter()
+            .map(|(id, _)| {
+                PeerRelstat::new(
+                    id.to_string(),
+                    &NodeReleaseStatus {
+                        running: v(TARGET),
+                        have: vec![v(TARGET)],
+                        mode: UpdateMode::Auto,
+                        wave: 0,
+                        attempt: None,
+                        wait_reason: None,
+                    },
+                )
+            })
+            .collect();
         let opts = UpdateLoopOptions {
             tick_secs: 15,
             jitter_max_secs: 0,
-            peers: no_peers(),
+            peers: Arc::new(move || peers.clone()),
             restart_env: RestartEnv::default(),
             restart: default_restart_runner(),
         };
@@ -8666,5 +8764,227 @@ mod loop_tests {
         update.publish_relstat();
         assert!(state.relstat().is_none());
         assert!(state.snapshot_msg().relstat.is_none());
+    }
+
+    /// A neighbour's `relstat` view for the source pick (stage 8b): the
+    /// given `have`, wave 0 (no effect on the wave gate), nothing else.
+    fn peer_with(node: &str, have: Vec<semver::Version>) -> PeerRelstat {
+        PeerRelstat::new(
+            node,
+            &NodeReleaseStatus {
+                running: v(TARGET),
+                have,
+                mode: UpdateMode::Auto,
+                wave: 0,
+                attempt: None,
+                wait_reason: None,
+            },
+        )
+    }
+
+    /// 28. Stage 8b: a failed upgrade is ONE `down` event for
+    /// `release:<target>` with the tick's reason, delivered to the
+    /// recorder's subscribers by the tick wrapper — and nothing else.
+    #[tokio::test]
+    async fn loop_failed_upgrade_writes_down_event_for_subscribers() {
+        use crate::events::EventChange;
+        use tokio::sync::mpsc::error::TryRecvError;
+        let key = test_key();
+        let ann = signed_for(&good_body(), &key);
+        let bad1 = source("ev-fail-1", 2, &bad_body()).await;
+        let bad2 = source("ev-fail-2", 3, &bad_body()).await;
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut sources = addrs(&[&bad1, &bad2]);
+        sources.push((4, format!("127.0.0.1:{dead_port}")));
+        let (dir, state, opts) = updater("ev-fail", &ann, &key, auto_config(), &sources).await;
+        saved_state(&dir, ReleaseState::Downloading);
+        // The tap is open before the loop exists.
+        let mut rx = state.events.lock().unwrap().subscribe();
+        let mut update = UpdateLoop::new(state, opts);
+
+        let out = update.tick().await.unwrap();
+        assert_eq!(
+            (out.before, out.after),
+            (ReleaseState::Downloading, ReleaseState::Failed),
+            "{}",
+            out.reason
+        );
+        let ev = rx.try_recv().expect("one event for the failed upgrade");
+        assert_eq!((ev.change, ev.target.as_str()), (EventChange::Down, "release:0.3.0"));
+        assert_eq!(ev.detail, Some(out.reason));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)), "exactly one event");
+        cleanup(&[&dir, &bad1.dir, &bad2.dir]);
+    }
+
+    /// 29. Stage 8b: `idle → blocked` by the machine is ONE `down` event
+    /// with the tick's reason; a second `try_recv` finds nothing.
+    #[tokio::test]
+    async fn loop_blocked_by_tick_writes_one_down_event() {
+        use crate::events::EventChange;
+        use tokio::sync::mpsc::error::TryRecvError;
+        let key = test_key();
+        let body = good_body();
+        let ann = signed_for(&body, &key);
+        let src = source("ev-pin", 2, &body).await;
+        let cfg_update = UpdateConfig {
+            pin: Some(v("0.3.1")),
+            ..auto_config()
+        };
+        let (dir, state, opts) = updater("ev-pin", &ann, &key, cfg_update, &addrs(&[&src])).await;
+        let mut rx = state.events.lock().unwrap().subscribe();
+        let mut update = UpdateLoop::new(state, opts);
+
+        let out = update.tick().await.unwrap();
+        assert_eq!((out.before, out.after), (ReleaseState::Idle, ReleaseState::Blocked));
+        let ev = rx.try_recv().expect("one event for the blocked target");
+        assert_eq!((ev.change, ev.target.as_str()), (EventChange::Down, "release:0.3.0"));
+        assert_eq!(ev.detail, Some(out.reason));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)), "exactly one event");
+        assert_eq!(hits(&src), 0, "no request was made");
+        cleanup(&[&dir, &src.dir]);
+    }
+
+    /// 30. Stage 8b: the health gate's verdict as an event — a rollback is
+    /// `down` with `rolled back: <reason>` (bare `rolled back` for an empty
+    /// reason), a pass is `recovered` without detail.
+    #[test]
+    fn gate_verdict_writes_recovered_or_down_event() {
+        use crate::events::{EventChange, EventRecorder};
+        let mut r = EventRecorder::new(1);
+        let mut rx = r.subscribe();
+        record_gate_verdict(&mut r, &v("0.3.0"), false, "gossip 0 ответов за 120 с", 5_000);
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(
+            (ev.change, ev.target.as_str(), ev.at_ms),
+            (EventChange::Down, "release:0.3.0", 5_000)
+        );
+        assert_eq!(ev.detail, Some("rolled back: gossip 0 ответов за 120 с".to_string()));
+        record_gate_verdict(&mut r, &v("0.3.0"), true, "", 6_000);
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(
+            (ev.change, ev.target.as_str(), ev.at_ms),
+            (EventChange::Recovered, "release:0.3.0", 6_000)
+        );
+        assert_eq!(ev.detail, None);
+        record_gate_verdict(&mut r, &v("0.3.0"), false, "", 7_000);
+        assert_eq!(rx.try_recv().unwrap().detail, Some("rolled back".to_string()));
+        assert!(rx.try_recv().is_err(), "exactly three events");
+    }
+
+    /// 31. Stage 8b: only the neighbours whose `relstat.have` lists the
+    /// target are sources (DECISIONS §7): no entry, an empty `have` or an
+    /// entry about a node outside the config make no source; the bad list
+    /// still removes the candidate.
+    #[test]
+    fn release_sources_keep_only_peers_that_have_the_target() {
+        fn ids(
+            state: &NodeState,
+            target: &semver::Version,
+            peers: &[PeerRelstat],
+            bad: &std::collections::HashMap<u32, u64>,
+        ) -> Vec<u32> {
+            release_sources(state, target, peers, bad, 1_000)
+                .into_iter()
+                .map(|s| s.id)
+                .collect()
+        }
+        let mut cfg = NetworkConfig::bootstrap(SECRET.into(), "pick".into());
+        cfg.self_id = 1;
+        cfg.nodes[0].id = 1;
+        for id in [2, 3, 4] {
+            cfg.nodes.push(NodeEntry {
+                id,
+                name: format!("n{id}"),
+                public_key: None,
+                address: Some(format!("10.0.0.{id}:7000")),
+                ssh: None,
+            });
+        }
+        cfg.recompute_hash();
+        let state = NodeState::new(cfg);
+        let target = v(TARGET);
+        let none = std::collections::HashMap::new();
+        let peers = vec![
+            peer_with("2", vec![v(TARGET)]),
+            peer_with("3", vec![]),
+            peer_with("9", vec![v(TARGET)]),
+        ];
+        assert_eq!(
+            ids(&state, &target, &peers, &none),
+            vec![2],
+            "2 has the target; 3 has an empty have, 4 has no entry, 9 is not in the config"
+        );
+        assert!(ids(&state, &target, &[], &none).is_empty(), "no relstat at all — no sources");
+        let mut bad = std::collections::HashMap::new();
+        bad.insert(2u32, 1_060u64);
+        assert!(
+            ids(&state, &target, &peers, &bad).is_empty(),
+            "the bad list removes the only candidate"
+        );
+    }
+
+    /// 32. Stage 8b: of three live sources the round asks only the one
+    /// whose `relstat.have` lists the target — no entry or an empty `have`
+    /// means no request at all; the file still lands.
+    #[tokio::test]
+    async fn loop_tick_only_peers_with_target_in_have_are_asked() {
+        let key = test_key();
+        let body = good_body();
+        let ann = signed_for(&body, &key);
+        let a = source("have-a", 2, &body).await;
+        let b = source("have-b", 3, &body).await;
+        let c = source("have-c", 4, &body).await;
+        let (dir, state, mut opts) =
+            updater("have", &ann, &key, auto_config(), &addrs(&[&a, &b, &c])).await;
+        // A: no relstat entry, B: `have` without the target, C: has it.
+        opts.peers = Arc::new(move || {
+            vec![peer_with("3", vec![]), peer_with("4", vec![v(TARGET)])]
+        });
+        saved_state(&dir, ReleaseState::Downloading);
+        let mut update = UpdateLoop::new(state, opts);
+
+        let out = update.tick().await.unwrap();
+        assert_eq!(
+            (out.before, out.after),
+            (ReleaseState::Downloading, ReleaseState::Staged),
+            "{}",
+            out.reason
+        );
+        assert_eq!(hits(&c), 1, "the only neighbour that has the target is asked");
+        assert_eq!((hits(&a), hits(&b)), (0, 0), "no entry or no target — no request");
+        assert_eq!(std::fs::read(staged_file(&dir)).unwrap(), body, "the bytes as served");
+        cleanup(&[&dir, &a.dir, &b.dir, &c.dir]);
+    }
+
+    /// 33. Stage 8b: no neighbour has the target → no source, nobody is
+    /// asked, nothing is downloaded, the machine goes `downloading →
+    /// waiting` with the «нет источника» reason.
+    #[tokio::test]
+    async fn loop_tick_no_peer_has_target_waits_without_asking() {
+        let key = test_key();
+        let body = good_body();
+        let ann = signed_for(&body, &key);
+        let a = source("none-a", 2, &body).await;
+        let b = source("none-b", 3, &body).await;
+        let (dir, state, mut opts) =
+            updater("none", &ann, &key, auto_config(), &addrs(&[&a, &b])).await;
+        opts.peers = Arc::new(move || vec![peer_with("2", vec![]), peer_with("3", vec![])]);
+        saved_state(&dir, ReleaseState::Downloading);
+        let mut update = UpdateLoop::new(state, opts);
+
+        let out = update.tick().await.unwrap();
+        assert_eq!(
+            (out.before, out.after),
+            (ReleaseState::Downloading, ReleaseState::Waiting),
+            "{}",
+            out.reason
+        );
+        assert!(out.reason.starts_with("нет источника:"), "{}", out.reason);
+        assert_eq!((hits(&a), hits(&b)), (0, 0), "nobody is asked");
+        assert!(!staged_file(&dir).exists(), "nothing downloaded");
+        cleanup(&[&dir, &a.dir, &b.dir]);
     }
 }
