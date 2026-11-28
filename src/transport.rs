@@ -131,6 +131,13 @@ pub struct NodeState {
     /// published (no persist dir, a read error) → the key is absent on the
     /// wire, as on a legacy node. Runtime-only.
     pub relstat: Arc<RwLock<Option<crate::release::NodeReleaseStatus>>>,
+    /// Binary releases (stage 8c-1, DECISIONS §8): snapshot of THIS node's
+    /// `update-state.json` (`state` / `target` / `previous` / `pending`) for
+    /// the operator surfaces — the `release` block of `/api/health` and
+    /// `GET /api/release/status` — so they never touch the disk. Published
+    /// ONLY by the update loop, together with `relstat` (same disk read, so
+    /// both are consistent). `None` = not published yet. Runtime-only.
+    pub own_update: Arc<RwLock<Option<crate::release::UpdateState>>>,
     /// Binary releases (stage 8a): the neighbours' `relstat`, latest per node
     /// id — filled by BOTH receive paths (`gossip_round` and the push handler
     /// `gossip`) with the LOCAL receive time; last write wins, own id is
@@ -181,6 +188,7 @@ impl NodeState {
             update_config: Arc::new(RwLock::new(crate::release::UpdateConfig::default())),
             update_commands: Arc::new(RwLock::new(None)),
             relstat: Arc::new(RwLock::new(None)),
+            own_update: Arc::new(RwLock::new(None)),
             relstat_table: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
     }
@@ -208,6 +216,7 @@ impl NodeState {
             update_config: Arc::new(RwLock::new(crate::release::UpdateConfig::default())),
             update_commands: Arc::new(RwLock::new(None)),
             relstat: Arc::new(RwLock::new(None)),
+            own_update: Arc::new(RwLock::new(None)),
             relstat_table: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
     }
@@ -391,6 +400,20 @@ impl NodeState {
     /// Stage 8a: own `relstat` (a copy — no guard outlives this call).
     pub fn relstat(&self) -> Option<crate::release::NodeReleaseStatus> {
         self.relstat.read().unwrap().clone()
+    }
+
+    /// Stage 8c-1: publish the snapshot of THIS node's `update-state.json`.
+    /// Written only by the update loop (`UpdateLoop::publish_relstat`, right
+    /// after `set_relstat`, from the same disk read).
+    pub fn set_own_update(&self, st: crate::release::UpdateState) {
+        *self.own_update.write().unwrap() = Some(st);
+    }
+
+    /// Stage 8c-1: own `update-state.json` snapshot (a copy — no guard
+    /// outlives this call). `None` until the update loop has published it,
+    /// i.e. before the first tick after start or without a persist dir.
+    pub fn own_update(&self) -> Option<crate::release::UpdateState> {
+        self.own_update.read().unwrap().clone()
     }
 
     /// Stage 8a: store a neighbour's `relstat` — latest per node id, with the
@@ -1057,6 +1080,19 @@ pub async fn auth_middleware(
 // ---------- handlers ----------
 
 async fn health(State(state): State<Arc<NodeState>>) -> Json<serde_json::Value> {
+    // Stage 8c-1 (DECISIONS §8): own release block, built exactly like in
+    // `release_report` (release.rs) — only once the update loop has published
+    // a `relstat`; before that the key is absent, as on a legacy node.
+    let release = state.relstat().map(|rs| {
+        let upd = state
+            .own_update()
+            .unwrap_or_else(|| crate::release::UpdateState::new(0));
+        let ann = state.release.read().unwrap().clone();
+        let pubkey = *state.release_pubkey.read().unwrap();
+        let latest = crate::release::latest_release_version(ann.as_ref(), pubkey.as_ref());
+        let key_id = pubkey.as_ref().map(crate::release::key_id);
+        crate::release::own_release_block(&rs, &upd, latest.as_ref(), key_id)
+    });
     let g = state.cfg.read().unwrap();
     let parent_id = *state.parent.read().unwrap();
     let parent = parent_id.map(|pid| {
@@ -1067,13 +1103,17 @@ async fn health(State(state): State<Arc<NodeState>>) -> Json<serde_json::Value> 
             "addr": n.and_then(|n| n.address.clone()),
         })
     });
-    Json(json!({
+    let mut v = json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "node": g.self_name,
         "revision": g.revision,
         "parent": parent,
-    }))
+    });
+    if let Some(block) = release {
+        v["release"] = json!(block);
+    }
+    Json(v)
 }
 
 /// Inbound topology gossip: merge the peer's view (config, probe results,
@@ -1101,6 +1141,20 @@ async fn gossip(
 /// Current topology view (auth'd; used by `echoeye status`).
 async fn state_handler(State(state): State<Arc<NodeState>>) -> Json<GossipMessage> {
     Json(state.snapshot_msg())
+}
+
+/// `GET /api/release/status` (stage 8c-1, auth'd): the full release status
+/// report — own block, `latest` and a row per configured node — straight from
+/// `NodeState`, no disk access. Stage 8d passes the clarified legacy versions
+/// instead of the empty map used here.
+async fn release_status(
+    State(state): State<Arc<NodeState>>,
+) -> Json<crate::release::ReleaseStatusReport> {
+    Json(crate::release::release_report(
+        &state,
+        crate::checks::chrono_pseudo::Ts::now().unix_ms(),
+        &std::collections::HashMap::new(),
+    ))
 }
 
 /// M4.4: parent gate + monotonic version bump for the channel API.
@@ -1398,6 +1452,19 @@ impl NodeClient {
 
     pub async fn state(&self, addr: &str) -> anyhow::Result<GossipMessage> {
         let url = format!("http://{}/api/state", strip_scheme(addr));
+        let resp = self.http.get(&url).headers(self.auth_headers()).send().await?;
+        let resp = resp.error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    /// Stage 8c-1: the full release status report of `addr`
+    /// (`GET /api/release/status`) — own block, `latest`, a row per node —
+    /// for `echoeye release status` (stage 8c-2); same wire form as `state()`.
+    pub async fn release_status(
+        &self,
+        addr: &str,
+    ) -> anyhow::Result<crate::release::ReleaseStatusReport> {
+        let url = format!("http://{}/api/release/status", strip_scheme(addr));
         let resp = self.http.get(&url).headers(self.auth_headers()).send().await?;
         let resp = resp.error_for_status()?;
         Ok(resp.json().await?)
@@ -1796,6 +1863,15 @@ pub fn router(state: Arc<NodeState>) -> Router {
         .route(
             "/api/release/pin",
             post(release_pin).route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            )),
+        )
+        // Stage 8c-1: full release status report (own block, latest, a row
+        // per configured node) for the CLI (8c-2) and the UI (8c-3).
+        .route(
+            "/api/release/status",
+            get(release_status).route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 auth_middleware,
             )),
@@ -4229,6 +4305,138 @@ mod tests {
             file_before,
             "rejected requests must not touch update.toml"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Stage 8c-1: `/api/health` carries the `release` block only once the
+    /// update loop has published a `relstat` — before that the key is absent
+    /// (not null), as on a legacy node; the five old keys stay as they were.
+    #[tokio::test]
+    async fn health_carries_release_block_only_once_published() {
+        let state = test_state();
+        let before = health(State(state.clone())).await.0;
+        assert_eq!(before["status"], "ok");
+        assert!(
+            before.get("release").is_none(),
+            "no block before the loop publishes"
+        );
+        assert_eq!(before.as_object().unwrap().len(), 5, "the five old keys only");
+
+        state.set_relstat(relstat_of(
+            "0.3.0",
+            &["0.3.0"],
+            crate::release::UpdateMode::Auto,
+            0,
+            None,
+        ));
+        state.set_own_update(crate::release::UpdateState::new(0));
+        let after = health(State(state.clone())).await.0;
+        let key_id = crate::release::baked_pubkey_or_none().map(|k| crate::release::key_id(&k));
+        assert_eq!(after["release"]["running"], "0.3.0");
+        assert_eq!(after["release"]["state"], "idle");
+        assert_eq!(after["release"]["mode"], "auto");
+        assert_eq!(after["release"]["have"], json!(["0.3.0"]));
+        assert_eq!(after["release"]["key_id"], json!(key_id));
+        assert_eq!(after["status"], "ok");
+        assert_eq!(after["version"], env!("CARGO_PKG_VERSION"));
+        for key in ["status", "version", "node", "revision", "parent"] {
+            assert!(after.get(key).is_some(), "{key} is still there");
+        }
+        assert_eq!(after.as_object().unwrap().len(), 6, "five old keys + release");
+    }
+
+    /// Stage 8c-1: `GET /api/release/status` answers only with the wire
+    /// token: before the loop publishes anything `own` is null and `nodes`
+    /// is empty; after `set_relstat` + `set_own_update` the own row appears.
+    #[tokio::test]
+    async fn release_status_route_answers_only_with_auth() {
+        let (state, dir) = update_api_node("relstatus");
+        let client = NodeClient::new("test-secret".into(), 1);
+        let addr = serve_update_api(&state).await;
+        let url = format!("http://{addr}/api/release/status");
+
+        // No headers -> the middleware guards the route.
+        let r = client.http.get(&url).send().await.unwrap();
+        assert!(
+            !r.status().is_success(),
+            "no token must not be a success, got {}",
+            r.status()
+        );
+
+        let r = client
+            .http
+            .get(&url)
+            .headers(client.auth_headers())
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+        let report: serde_json::Value = r.json().await.unwrap();
+        assert!(report["own"].is_null(), "nothing published yet");
+        assert_eq!(report["nodes"], json!([]));
+        assert_eq!(report["latest"], serde_json::Value::Null);
+        assert_eq!(report["behind_count"], 0);
+        assert_eq!(report["failed_count"], 0);
+
+        state.set_relstat(relstat_of(
+            "0.3.0",
+            &["0.3.0"],
+            crate::release::UpdateMode::Auto,
+            0,
+            None,
+        ));
+        state.set_own_update(crate::release::UpdateState::new(0));
+        let r = client
+            .http
+            .get(&url)
+            .headers(client.auth_headers())
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+        let report: serde_json::Value = r.json().await.unwrap();
+        assert!(!report["own"].is_null(), "the own block is published");
+        assert_eq!(report["own"]["running"], "0.3.0");
+        assert_eq!(report["own"]["state"], "idle");
+        let nodes = report["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["id"], 1);
+        assert_eq!(nodes[0]["is_self"], true);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Stage 8c-1: `NodeClient::release_status` deserialises the route's
+    /// report — zero counters before, the own block after a publication.
+    #[tokio::test]
+    async fn node_client_release_status_fetches_report() {
+        let (state, dir) = update_api_node("relstatus-client");
+        let client = NodeClient::new("test-secret".into(), 1);
+        let addr = serve_update_api(&state).await;
+
+        let report = client.release_status(&addr).await.unwrap();
+        assert_eq!(report.behind_count, 0);
+        assert_eq!(report.failed_count, 0);
+        assert!(report.own.is_none(), "nothing published yet");
+        assert!(report.nodes.is_empty(), "no own row without a block");
+
+        state.set_relstat(relstat_of(
+            "0.3.0",
+            &["0.3.0"],
+            crate::release::UpdateMode::Auto,
+            0,
+            None,
+        ));
+        state.set_own_update(crate::release::UpdateState::new(0));
+        let report = client.release_status(&addr).await.unwrap();
+        assert_eq!(
+            report.own.as_ref().unwrap().running,
+            semver::Version::parse("0.3.0").unwrap()
+        );
+        assert_eq!(report.nodes.len(), 1);
+        assert_eq!(report.nodes[0].id, 1);
+        assert!(report.nodes[0].is_self);
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

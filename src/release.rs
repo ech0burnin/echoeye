@@ -1097,8 +1097,8 @@ pub struct NodeReleaseStatus {
     pub wait_reason: Option<String>,
 }
 
-/// A neighbour's `relstat` reduced to what the wave gate needs — a view,
-/// no serde.
+/// A neighbour's `relstat` reduced to what the wave gate and the release
+/// report need — a view, no serde.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerRelstat {
     /// Peer id, for `reason` texts.
@@ -1108,6 +1108,10 @@ pub struct PeerRelstat {
     /// Verified `releases/<v>/` of the peer — the source pick by `have` (not in 8a).
     pub have: Vec<semver::Version>,
     pub attempt: Option<NodeAttempt>,
+    /// The peer's update policy (`relstat.mode`) — for the operator report.
+    pub mode: UpdateMode,
+    /// Why the peer waits or is blocked (`relstat.wait_reason`).
+    pub wait_reason: Option<String>,
 }
 
 impl PeerRelstat {
@@ -1119,8 +1123,104 @@ impl PeerRelstat {
             running: status.running.clone(),
             have: status.have.clone(),
             attempt: status.attempt.clone(),
+            mode: status.mode,
+            wait_reason: status.wait_reason.clone(),
         }
     }
+}
+
+/// Own node's block of the release status report (stage 8c-1, DECISIONS §8):
+/// what runs, what is the newest known manifest, where the update diagram is
+/// and what it waits for. One struct for every operator surface — the
+/// `release` key of `/api/health`, `GET /api/release/status`, the CLI and the
+/// UI — so none of them derives the values its own way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseOwnBlock {
+    /// Version of THIS binary (`relstat.running`).
+    #[serde(with = "version_json")]
+    pub running: semver::Version,
+    /// Newest known signed manifest, regardless of pin/mode.
+    #[serde(with = "version_opt_json")]
+    pub latest: Option<semver::Version>,
+    /// Current state of the update diagram.
+    pub state: ReleaseState,
+    /// The version being worked on (`update-state.target`).
+    #[serde(with = "version_opt_json")]
+    pub target: Option<semver::Version>,
+    /// Rollback target (`update-state.previous`).
+    #[serde(with = "version_opt_json")]
+    pub previous: Option<semver::Version>,
+    /// Candidate marker — `Some` only between the switch and the end of the gate.
+    pub pending: Option<PendingMarker>,
+    /// Update policy of this node.
+    pub mode: UpdateMode,
+    /// Rollout wave of this node.
+    pub wave: u32,
+    /// Verified `releases/<v>/` directories on this node.
+    #[serde(with = "version_vec_json")]
+    pub have: Vec<semver::Version>,
+    /// Outcome of the last attempt on some version.
+    pub attempt: Option<NodeAttempt>,
+    /// Why the node is waiting or blocked.
+    pub wait_reason: Option<String>,
+    /// `key_id` of the baked release pubkey (`None` = dev build).
+    pub key_id: Option<String>,
+}
+
+/// One row of the node table in the release status report (stage 8c-1):
+/// one per `cfg.nodes` entry, sorted by id. `version` is ready-made text for
+/// the CLI and the UI (exact version, `<v> (legacy)` or `legacy (<0.3.0)`);
+/// `legacy` = the node sent no `relstat`; "waits" is a non-empty `wait_reason`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseNodeRow {
+    /// Node id from the config.
+    pub id: u32,
+    /// Node name from the config.
+    pub name: String,
+    /// This row is the node answering the request.
+    pub is_self: bool,
+    /// Exact running version; `None` when a legacy node's version is unknown.
+    #[serde(with = "version_opt_json")]
+    pub running: Option<semver::Version>,
+    /// No `relstat` from this node — a binary older than 0.3.0.
+    pub legacy: bool,
+    /// Text for the CLI and the UI (exact version or a `legacy` label).
+    pub version: String,
+    /// Verified `releases/<v>/` directories of the node; empty for legacy.
+    #[serde(with = "version_vec_json")]
+    pub have: Vec<semver::Version>,
+    /// Update policy of the node; `None` for legacy.
+    pub mode: Option<UpdateMode>,
+    /// Rollout wave of the node; `None` for legacy.
+    pub wave: Option<u32>,
+    /// Outcome of the node's last attempt on some version.
+    pub attempt: Option<NodeAttempt>,
+    /// Why the node is waiting or blocked.
+    pub wait_reason: Option<String>,
+    /// `latest` is known and `running` is absent or older than it.
+    pub behind: bool,
+    /// The last attempt on `latest` ended in a rollback or a download failure.
+    pub failed: bool,
+}
+
+/// Full release status report (stage 8c-1): the answer of
+/// `GET /api/release/status` and of `NodeClient::release_status`. `latest` is
+/// the newest known manifest, `own` is absent until the update loop has
+/// published something, `nodes` holds a row per configured node; the counters
+/// are the number of rows with `behind` / `failed` set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseStatusReport {
+    /// Newest known signed manifest, regardless of pin/mode.
+    #[serde(with = "version_opt_json")]
+    pub latest: Option<semver::Version>,
+    /// Own node's block; `None` = the update loop published nothing yet.
+    pub own: Option<ReleaseOwnBlock>,
+    /// One row per `cfg.nodes` entry (own row only when `own` is set), by id.
+    pub nodes: Vec<ReleaseNodeRow>,
+    /// Rows with `behind == true`.
+    pub behind_count: usize,
+    /// Rows with `failed == true`.
+    pub failed_count: usize,
 }
 
 /// Download attempts per round before the sources count as exhausted
@@ -3609,23 +3709,35 @@ pub fn spawn_update_loop(
 /// `wait_reason`. Reads the disk, so the update loop publishes the result
 /// after a tick or a command; `snapshot_msg` only reads it.
 pub fn load_own_relstat(dir: &Path, cfg: &UpdateConfig) -> Result<NodeReleaseStatus> {
+    Ok(load_own_status(dir, cfg)?.0)
+}
+
+/// Own `relstat` and the `update-state.json` snapshot it was built from
+/// (stage 8c-1): one disk pass for both, so the update loop publishes them
+/// together and the operator surfaces never touch the disk. Same reads and
+/// errors as [`load_own_relstat`], which is now a wrapper over this.
+pub fn load_own_status(dir: &Path, cfg: &UpdateConfig) -> Result<(NodeReleaseStatus, UpdateState)> {
     let running = running_version()?;
     let have = release_dirs(dir)?;
     let st = load_update_state(dir)?;
-    Ok(st.relstat(&running, have, cfg.mode, cfg.wave))
+    Ok((st.relstat(&running, have, cfg.mode, cfg.wave), st))
 }
 
 impl UpdateLoop {
-    /// Publish own `relstat` into `NodeState` (stage 8a). No persist dir →
-    /// nothing to publish, the field stays as it was; a read error is a
-    /// warning with the path, the previous value stays too.
+    /// Publish own `relstat` and the `update-state.json` snapshot into
+    /// `NodeState` (stage 8a + 8c-1), both from one disk read. No persist
+    /// dir → nothing to publish, both fields stay as they were; a read
+    /// error is one warning with the path, both previous values stay too.
     pub fn publish_relstat(&self) {
         let Some(dir) = self.dir() else {
             return;
         };
         let cfg = self.state.update_config();
-        match load_own_relstat(&dir, &cfg) {
-            Ok(rs) => self.state.set_relstat(rs),
+        match load_own_status(&dir, &cfg) {
+            Ok((rs, st)) => {
+                self.state.set_relstat(rs);
+                self.state.set_own_update(st)
+            }
             Err(e) => tracing::warn!(
                 dir = %dir.display(),
                 error = %format!("{e:#}"),
@@ -3633,6 +3745,206 @@ impl UpdateLoop {
             ),
         }
     }
+}
+
+/// `latest` for the release report: the version of the one signed manifest
+/// the node knows. Parsed exactly like [`release_candidate`] —
+/// `verify_manifest` with a baked key, a `format` check without one — but
+/// without the `running` comparison, pin or mode: those are policy, not
+/// "what is newer". Logs nothing, never panics.
+pub fn latest_release_version(
+    ann: Option<&ReleaseAnnounce>,
+    pubkey: Option<&VerifyingKey>,
+) -> Option<semver::Version> {
+    let ann = ann?;
+    let manifest = match pubkey {
+        Some(key) => verify_manifest(&ann.payload, &ann.sig, Some(key)).ok()?,
+        None => {
+            let m: ReleaseManifest = serde_json::from_str(&ann.payload).ok()?;
+            if m.format != MANIFEST_FORMAT {
+                return None;
+            }
+            m
+        }
+    };
+    semver::Version::parse(&manifest.version).ok()
+}
+
+/// Own node's block for the report from facts already in memory:
+/// `running` / `have` / `mode` / `wave` / `attempt` / `wait_reason` come from
+/// the `relstat` built by [`UpdateState::relstat`] (never derived a second
+/// time), `state` / `target` / `previous` / `pending` — from the state
+/// snapshot. Reads no disk, logs nothing, never panics.
+pub fn own_release_block(
+    relstat: &NodeReleaseStatus,
+    update: &UpdateState,
+    latest: Option<&semver::Version>,
+    key_id: Option<String>,
+) -> ReleaseOwnBlock {
+    ReleaseOwnBlock {
+        running: relstat.running.clone(),
+        latest: latest.cloned(),
+        state: update.state,
+        target: update.target.clone(),
+        previous: update.previous.clone(),
+        pending: update.pending.clone(),
+        mode: relstat.mode,
+        wave: relstat.wave,
+        have: relstat.have.clone(),
+        attempt: relstat.attempt.clone(),
+        wait_reason: relstat.wait_reason.clone(),
+        key_id,
+    }
+}
+
+/// Node table of the report from facts already in memory (stage 8c-1): one
+/// row per `nodes` entry, sorted by id — the own row from `own` (absent while
+/// the loop has published nothing), a peer's from its `relstat`, a node without
+/// one is `legacy` with the clarified `legacy_versions` text when it has any.
+/// `behind` = `latest` known and `running` absent or older; `failed` = the last
+/// attempt on `latest` rolled back or failed; an id missing from `nodes` — no row.
+pub fn build_release_report(
+    nodes: &[(u32, String)],
+    self_id: u32,
+    own: Option<&ReleaseOwnBlock>,
+    peers: &[PeerRelstat],
+    latest: Option<&semver::Version>,
+    legacy_versions: &std::collections::HashMap<u32, String>,
+) -> ReleaseStatusReport {
+    let is_behind = |running: Option<&semver::Version>| match latest {
+        Some(latest) => running.map(|r| r < latest).unwrap_or(true),
+        None => false,
+    };
+    let is_failed = |attempt: Option<&NodeAttempt>| match (attempt, latest) {
+        (Some(a), Some(latest)) => {
+            a.version == *latest
+                && matches!(a.outcome, AttemptOutcome::RolledBack | AttemptOutcome::Failed)
+        }
+        _ => false,
+    };
+    // A node with a relstat (own or a peer): exact version, everything known.
+    let full = |id: u32,
+                name: &str,
+                is_self: bool,
+                running: &semver::Version,
+                have: &[semver::Version],
+                mode: UpdateMode,
+                wave: u32,
+                attempt: Option<NodeAttempt>,
+                wait_reason: Option<String>| {
+        let failed = is_failed(attempt.as_ref());
+        ReleaseNodeRow {
+            id,
+            name: name.to_string(),
+            is_self,
+            running: Some(running.clone()),
+            legacy: false,
+            version: running.to_string(),
+            have: have.to_vec(),
+            mode: Some(mode),
+            wave: Some(wave),
+            attempt,
+            wait_reason,
+            behind: is_behind(Some(running)),
+            failed,
+        }
+    };
+    let mut ordered: Vec<(u32, &str)> = nodes
+        .iter()
+        .map(|(id, name)| (*id, name.as_str()))
+        .collect();
+    ordered.sort_by_key(|(id, _)| *id);
+    let mut rows: Vec<ReleaseNodeRow> = Vec::with_capacity(ordered.len());
+    for (id, name) in ordered {
+        let row = if id == self_id {
+            let Some(own) = own else { continue };
+            full(
+                id,
+                name,
+                true,
+                &own.running,
+                &own.have,
+                own.mode,
+                own.wave,
+                own.attempt.clone(),
+                own.wait_reason.clone(),
+            )
+        } else if let Some(p) = peers.iter().find(|p| p.node == id.to_string()) {
+            full(
+                id,
+                name,
+                false,
+                &p.running,
+                &p.have,
+                p.mode,
+                p.wave,
+                p.attempt.clone(),
+                p.wait_reason.clone(),
+            )
+        } else {
+            // No relstat from this node: a legacy binary (< 0.3.0).
+            let clarified = legacy_versions
+                .get(&id)
+                .and_then(|s| semver::Version::parse(s).ok());
+            ReleaseNodeRow {
+                id,
+                name: name.to_string(),
+                is_self: false,
+                running: clarified.clone(),
+                legacy: true,
+                version: match &clarified {
+                    Some(v) => format!("{v} (legacy)"),
+                    None => "legacy (<0.3.0)".to_string(),
+                },
+                have: Vec::new(),
+                mode: None,
+                wave: None,
+                attempt: None,
+                wait_reason: None,
+                behind: is_behind(clarified.as_ref()),
+                failed: is_failed(None),
+            }
+        };
+        rows.push(row);
+    }
+    ReleaseStatusReport {
+        latest: latest.cloned(),
+        own: own.cloned(),
+        behind_count: rows.iter().filter(|r| r.behind).count(),
+        failed_count: rows.iter().filter(|r| r.failed).count(),
+        nodes: rows,
+    }
+}
+
+/// Read the full report from `NodeState` (stage 8c-1): the config's nodes,
+/// own `relstat` + `update-state.json` snapshot (published by the update
+/// loop), the announce and pubkey the loop works from, and the fresh
+/// neighbours' `relstat`. No disk access; every lock is taken and dropped in
+/// its own statement, so no two guards ever overlap.
+pub fn release_report(
+    state: &crate::transport::NodeState,
+    now_ms: u64,
+    legacy_versions: &std::collections::HashMap<u32, String>,
+) -> ReleaseStatusReport {
+    let (self_id, nodes) = {
+        let cfg = state.cfg.read().unwrap();
+        (
+            cfg.self_id,
+            cfg.nodes
+                .iter()
+                .map(|n| (n.id, n.name.clone()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let relstat = state.relstat();
+    let upd = state.own_update().unwrap_or_else(|| UpdateState::new(0));
+    let ann = state.release.read().unwrap().clone();
+    let pubkey = *state.release_pubkey.read().unwrap();
+    let latest = latest_release_version(ann.as_ref(), pubkey.as_ref());
+    let key_id = pubkey.as_ref().map(crate::release::key_id);
+    let own = relstat.map(|rs| own_release_block(&rs, &upd, latest.as_ref(), key_id));
+    let peers = state.peer_relstats(now_ms);
+    build_release_report(&nodes, self_id, own.as_ref(), &peers, latest.as_ref(), legacy_versions)
 }
 
 #[cfg(test)]
@@ -5547,6 +5859,8 @@ mod update_tests {
                 version: v(ver),
                 outcome,
             }),
+            mode: UpdateMode::Manual,
+            wait_reason: None,
         }
     }
 
@@ -7621,6 +7935,8 @@ mod loop_tests {
                 version: v(TARGET),
                 outcome: AttemptOutcome::RolledBack,
             }),
+            mode: UpdateMode::Manual,
+            wait_reason: None,
         };
         let pubkey = key.verifying_key();
         let mut soak = SoakTracker::default();
@@ -7680,6 +7996,8 @@ mod loop_tests {
                 version: v(TARGET),
                 outcome: AttemptOutcome::Healthy,
             }),
+            mode: UpdateMode::Manual,
+            wait_reason: None,
         };
         let pubkey = key.verifying_key();
         let mut soak = SoakTracker::default();
@@ -7742,6 +8060,8 @@ mod loop_tests {
             running: v("0.2.0"),
             have: vec![],
             attempt: None,
+            mode: UpdateMode::Manual,
+            wait_reason: None,
         };
         let pubkey = key.verifying_key();
         let mut soak = SoakTracker::default();
@@ -8986,5 +9306,352 @@ mod loop_tests {
         assert_eq!((hits(&a), hits(&b)), (0, 0), "nobody is asked");
         assert!(!staged_file(&dir).exists(), "nothing downloaded");
         cleanup(&[&dir, &a.dir, &b.dir]);
+    }
+}
+
+/// Stage 8c-1 tests: the release status report — own block, `latest`, rows.
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A parsed version — the test's shorthand.
+    fn v(s: &str) -> semver::Version {
+        semver::Version::parse(s).unwrap()
+    }
+
+    /// A manifest of `version` with the proper `format` and `key_id`,
+    /// one platform artifact.
+    fn manifest_of(version: &str, key: &SigningKey) -> ReleaseManifest {
+        ReleaseManifest {
+            format: MANIFEST_FORMAT,
+            version: version.into(),
+            released_at: "2026-11-28T02:10:00Z".into(),
+            key_id: key_id(&key.verifying_key()),
+            artifacts: vec![PlatformArtifact {
+                target: "x86_64-unknown-linux-musl".into(),
+                file: "echoeye".into(),
+                size: 7_340_032,
+                sha256: "ab".repeat(32),
+                min_runner: "0.3.0".into(),
+            }],
+        }
+    }
+
+    /// A signed announce of `version` by `key`.
+    fn announce(version: &str, key: &SigningKey) -> ReleaseAnnounce {
+        sign_manifest(&manifest_of(version, key), key).unwrap()
+    }
+
+    /// `Waiting` with target 0.3.0, previous 0.2.0, reason «жду волну 0» and
+    /// the last attempt 0.3.0 rolled back.
+    fn waiting_update() -> UpdateState {
+        let mut st = UpdateState::new(1000);
+        st.state = ReleaseState::Waiting;
+        st.target = Some(v("0.3.0"));
+        st.previous = Some(v("0.2.0"));
+        st.reason = "жду волну 0".into();
+        st.last_attempt = Some(AttemptRecord {
+            version: v("0.3.0"),
+            outcome: AttemptOutcome::RolledBack,
+            reason: "gate failed".into(),
+            at: 1000,
+        });
+        st
+    }
+
+    /// A neighbour's view, as `NodeState::peer_relstats` builds it.
+    fn peer(
+        node: &str,
+        running: &str,
+        have: &[&str],
+        attempt: Option<(&str, AttemptOutcome)>,
+        wait_reason: Option<&str>,
+    ) -> PeerRelstat {
+        PeerRelstat::new(
+            node,
+            &NodeReleaseStatus {
+                running: v(running),
+                have: have.iter().map(|s| v(s)).collect(),
+                mode: UpdateMode::Auto,
+                wave: 0,
+                attempt: attempt.map(|(ver, outcome)| NodeAttempt {
+                    version: v(ver),
+                    outcome,
+                }),
+                wait_reason: wait_reason.map(str::to_string),
+            },
+        )
+    }
+
+    /// Own block of an idle node running `running`, nothing else known.
+    fn own_running(running: &str, latest: Option<&str>) -> ReleaseOwnBlock {
+        let rs = NodeReleaseStatus {
+            running: v(running),
+            have: vec![v(running)],
+            mode: UpdateMode::Auto,
+            wave: 0,
+            attempt: None,
+            wait_reason: None,
+        };
+        let latest = latest.map(v);
+        own_release_block(&rs, &UpdateState::new(0), latest.as_ref(), None)
+    }
+
+    /// 1. The own block is `relstat` (running/have/mode/wave/attempt/
+    ///    wait_reason) plus the state file (state/target/previous/pending),
+    ///    `latest` and `key_id` passed through — all 12 fields.
+    #[test]
+    fn own_release_block_mirrors_relstat_and_update_state() {
+        let st = waiting_update();
+        let rs = st.relstat(&v("0.2.1"), vec![v("0.2.0"), v("0.2.1")], UpdateMode::Auto, 1);
+        let latest = v("0.3.0");
+        let block = own_release_block(&rs, &st, Some(&latest), Some("cafebabe".into()));
+        assert_eq!(block.running, v("0.2.1"));
+        assert_eq!(block.latest, Some(latest));
+        assert_eq!(block.state, ReleaseState::Waiting);
+        assert_eq!(block.target, Some(v("0.3.0")));
+        assert_eq!(block.previous, Some(v("0.2.0")));
+        assert_eq!(block.pending, None);
+        assert_eq!(block.mode, UpdateMode::Auto);
+        assert_eq!(block.wave, 1);
+        assert_eq!(block.have, vec![v("0.2.0"), v("0.2.1")]);
+        assert_eq!(
+            block.attempt,
+            Some(NodeAttempt {
+                version: v("0.3.0"),
+                outcome: AttemptOutcome::RolledBack,
+            })
+        );
+        assert_eq!(block.wait_reason.as_deref(), Some("жду волну 0"));
+        assert_eq!(block.key_id.as_deref(), Some("cafebabe"));
+    }
+
+    /// 2. A fresh state and no release known: `Idle`, every optional
+    ///    field of the block is `None`.
+    #[test]
+    fn own_release_block_without_release_has_nulls() {
+        let st = UpdateState::new(0);
+        let rs = st.relstat(&v("0.2.1"), vec![], UpdateMode::Manual, 0);
+        let block = own_release_block(&rs, &st, None, None);
+        assert_eq!(block.state, ReleaseState::Idle);
+        assert_eq!(block.running, v("0.2.1"));
+        assert!(block.latest.is_none());
+        assert!(block.target.is_none());
+        assert!(block.previous.is_none());
+        assert!(block.pending.is_none());
+        assert!(block.attempt.is_none());
+        assert!(block.wait_reason.is_none());
+        assert!(block.key_id.is_none());
+    }
+
+    /// 3. `latest` is the version of a valid announce only: nothing known,
+    ///    a foreign signature or a foreign `format` give `None`; a dev build
+    ///    (no baked key) takes the unsigned payload with the right format.
+    #[test]
+    fn latest_release_version_reads_only_a_valid_announce() {
+        assert_eq!(latest_release_version(None, None), None);
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let pubkey = key.verifying_key();
+        let good = announce("0.3.0", &key);
+        assert_eq!(latest_release_version(Some(&good), Some(&pubkey)), Some(v("0.3.0")));
+        assert_eq!(latest_release_version(Some(&good), None), Some(v("0.3.0")), "dev build");
+
+        let foreign = announce("0.3.0", &SigningKey::from_bytes(&[9u8; 32]));
+        assert_eq!(
+            latest_release_version(Some(&foreign), Some(&pubkey)),
+            None,
+            "foreign signature"
+        );
+
+        let broken = ReleaseAnnounce {
+            payload: "{not json".into(),
+            sig: String::new(),
+        };
+        assert_eq!(latest_release_version(Some(&broken), None), None, "not json");
+
+        let mut wrong_format = manifest_of("0.3.0", &key);
+        wrong_format.format += 1;
+        let wrong = ReleaseAnnounce {
+            payload: wrong_format.to_payload().unwrap(),
+            sig: String::new(),
+        };
+        assert_eq!(latest_release_version(Some(&wrong), None), None, "foreign format");
+        assert_eq!(
+            latest_release_version(Some(&wrong), Some(&pubkey)),
+            None,
+            "foreign format with a key"
+        );
+    }
+
+    /// 4. Rows come from `nodes` by id: the own row from `own`, a peer's
+    ///    from its relstat, a node without one is legacy; `behind` and
+    ///    `failed` are counted, "waits" is the non-empty `wait_reason`.
+    #[test]
+    fn report_rows_mark_behind_failed_and_waiting() {
+        let latest = v("0.3.0");
+        let nodes: Vec<(u32, String)> = (1..=5).map(|i| (i, format!("n{i}"))).collect();
+        let own = own_running("0.3.0", Some("0.3.0"));
+        let peers = vec![
+            peer("2", "0.2.1", &["0.2.0", "0.2.1"], None, None),
+            peer(
+                "3",
+                "0.3.0",
+                &["0.3.0"],
+                Some(("0.3.0", AttemptOutcome::RolledBack)),
+                None,
+            ),
+            peer("4", "0.2.1", &["0.2.1"], None, Some("жду волну 0")),
+        ];
+        let report =
+            build_release_report(&nodes, 1, Some(&own), &peers, Some(&latest), &HashMap::new());
+        assert_eq!(report.latest, Some(latest.clone()));
+        let ids: Vec<u32> = report.nodes.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5], "a row per node, by id");
+        let row = |id: u32| report.nodes.iter().find(|r| r.id == id).cloned().unwrap();
+
+        assert!(row(1).is_self, "the own row is marked");
+        assert!(!row(1).behind && !row(1).failed, "self runs latest");
+
+        assert!(row(2).behind && !row(2).failed, "older than latest");
+        assert_eq!(row(2).version, "0.2.1");
+        assert_eq!(row(2).have, vec![v("0.2.0"), v("0.2.1")]);
+        assert_eq!(row(2).mode, Some(UpdateMode::Auto));
+
+        assert!(
+            row(3).failed && !row(3).behind,
+            "runs latest, but the attempt on it rolled back"
+        );
+        assert_eq!(
+            row(3).attempt,
+            Some(NodeAttempt {
+                version: v("0.3.0"),
+                outcome: AttemptOutcome::RolledBack,
+            })
+        );
+
+        assert!(row(4).behind);
+        assert_eq!(row(4).wait_reason.as_deref(), Some("жду волну 0"), "waits");
+
+        assert!(row(5).legacy, "in the config, sent no relstat");
+        assert_eq!(row(5).version, "legacy (<0.3.0)");
+        assert_eq!(row(5).running, None);
+        assert!(row(5).behind, "an unknown version is behind a known latest");
+        assert_eq!((row(5).mode, row(5).wave, row(5).attempt, row(5).wait_reason), (None, None, None, None));
+
+        assert_eq!((report.behind_count, report.failed_count), (3, 1));
+    }
+
+    /// 5. A legacy node with a clarified version (stage 8d's map) shows it
+    ///    as `"<v> (legacy)"`; an unparsable clarification is as good as none.
+    #[test]
+    fn report_legacy_row_with_clarified_version_shows_it() {
+        let nodes: Vec<(u32, String)> = vec![(1, "one".into()), (7, "seven".into())];
+        let own = own_running("0.3.0", Some("0.3.0"));
+        let latest = v("0.3.0");
+        let clarified: HashMap<u32, String> = [(7, "0.2.0".to_string())].into_iter().collect();
+        let report = build_release_report(&nodes, 1, Some(&own), &[], Some(&latest), &clarified);
+        let seven = &report.nodes[1];
+        assert_eq!(seven.id, 7);
+        assert!(seven.legacy);
+        assert_eq!(seven.running, Some(v("0.2.0")));
+        assert_eq!(seven.version, "0.2.0 (legacy)");
+        assert!(seven.behind, "0.2.0 is behind 0.3.0");
+        assert!(!seven.failed);
+
+        let broken: HashMap<u32, String> = [(7, "?".to_string())].into_iter().collect();
+        let report = build_release_report(&nodes, 1, Some(&own), &[], Some(&latest), &broken);
+        let seven = &report.nodes[1];
+        assert!(seven.legacy);
+        assert_eq!(seven.running, None);
+        assert_eq!(seven.version, "legacy (<0.3.0)");
+    }
+
+    /// 6. No `latest` known → nobody is behind or failed, whatever the
+    ///    attempts and legacy nodes are; both counters are zero.
+    #[test]
+    fn report_without_latest_marks_nobody_behind_or_failed() {
+        let nodes: Vec<(u32, String)> =
+            vec![(1, "one".into()), (2, "two".into()), (3, "three".into())];
+        let own = own_running("0.3.0", None);
+        let peers = vec![peer(
+            "2",
+            "0.2.0",
+            &[],
+            Some(("0.3.0", AttemptOutcome::Failed)),
+            None,
+        )];
+        let report = build_release_report(&nodes, 1, Some(&own), &peers, None, &HashMap::new());
+        assert_eq!(report.latest, None);
+        assert_eq!(report.nodes.len(), 3);
+        assert!(report.nodes.iter().all(|r| !r.behind && !r.failed));
+        assert_eq!((report.behind_count, report.failed_count), (0, 0));
+    }
+
+    /// 7. A relstat of a node missing from the config gives no row; without
+    ///    an own block the own node has no row either and `own` stays `None`.
+    #[test]
+    fn report_skips_relstat_of_nodes_not_in_config_and_self_row_without_own() {
+        let nodes: Vec<(u32, String)> = vec![(1, "one".into())];
+        let latest = v("0.3.0");
+        let peers = vec![peer("9", "0.2.0", &[], None, None)];
+        let own = own_running("0.3.0", Some("0.3.0"));
+        let report =
+            build_release_report(&nodes, 1, Some(&own), &peers, Some(&latest), &HashMap::new());
+        assert_eq!(report.nodes.len(), 1, "node 9 is not in the config");
+        assert_eq!(report.nodes[0].id, 1);
+        assert_eq!(report.own, Some(own));
+
+        let report = build_release_report(&nodes, 1, None, &peers, Some(&latest), &HashMap::new());
+        assert!(report.nodes.is_empty(), "no own block → no own row");
+        assert_eq!(report.own, None);
+        assert_eq!((report.behind_count, report.failed_count), (0, 0));
+    }
+
+    /// 8. On the wire every version is a string, the enums are kebab-case /
+    ///    lowercase, `None` is `null` (always 12 keys in `own`), counts are
+    ///    numbers.
+    #[test]
+    fn report_serializes_versions_as_strings() {
+        let st = waiting_update();
+        let rs = st.relstat(&v("0.3.0"), vec![v("0.2.1"), v("0.3.0")], UpdateMode::Auto, 1);
+        let latest = v("0.3.0");
+        let own = own_release_block(&rs, &st, Some(&latest), Some("cafebabe".into()));
+        let nodes: Vec<(u32, String)> = vec![(1, "one".into()), (2, "two".into())];
+        let peers = vec![peer("2", "0.2.1", &[], None, None)];
+        let report =
+            build_release_report(&nodes, 1, Some(&own), &peers, Some(&latest), &HashMap::new());
+        let json = serde_json::to_value(&report).unwrap();
+
+        assert_eq!(json["latest"], "0.3.0");
+        assert_eq!(json["behind_count"], 1);
+        // The own row counts too: its last attempt on `latest` (0.3.0) rolled back.
+        assert_eq!(json["failed_count"], 1);
+        assert_eq!(json["nodes"][0]["running"], "0.3.0");
+        assert_eq!(json["nodes"][0]["is_self"], true);
+        assert_eq!(json["nodes"][0]["attempt"]["outcome"], "rolled-back");
+        assert_eq!(json["nodes"][0]["attempt"]["version"], "0.3.0");
+        assert_eq!(json["nodes"][1]["running"], "0.2.1");
+        assert_eq!(json["nodes"][1]["have"], serde_json::json!([]));
+        assert_eq!(json["nodes"][1]["attempt"], serde_json::Value::Null);
+
+        assert_eq!(json["own"]["state"], "waiting");
+        assert_eq!(json["own"]["mode"], "auto");
+        assert_eq!(json["own"]["latest"], "0.3.0");
+        assert_eq!(json["own"]["target"], "0.3.0");
+        assert_eq!(json["own"]["previous"], "0.2.0");
+        assert_eq!(json["own"]["pending"], serde_json::Value::Null);
+        assert_eq!(json["own"]["key_id"], "cafebabe");
+        assert_eq!(json["own"]["wait_reason"], "жду волну 0");
+        assert_eq!(json["own"]["have"], serde_json::json!(["0.2.1", "0.3.0"]));
+        let mut keys: Vec<String> = json["own"].as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "attempt", "have", "key_id", "latest", "mode", "pending", "previous", "running",
+                "state", "target", "wait_reason", "wave",
+            ]
+        );
     }
 }
