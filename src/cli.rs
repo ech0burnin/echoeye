@@ -970,6 +970,224 @@ pub async fn status(dir: &str) -> Result<()> {
     Ok(())
 }
 
+/// 8c-2: `echoeye release status [DIR]` — print the release report of this
+/// node and its neighbours. A live daemon answers `GET /api/release/status`;
+/// if the daemon is unreachable (or older than 0.3.0) the report is rebuilt
+/// from local files only — no peer rows, their relstat lives in the daemon.
+/// Either way the command exits 0; only a missing/broken `network.toml` fails.
+pub async fn release_status(dir: &str) -> Result<()> {
+    let cfg = load_cfg_for_api(dir)?;
+    let addr = api_addr(&cfg);
+    let client = NodeClient::new(cfg.auth.network_secret.as_str().into(), cfg.self_id);
+    match client.release_status(&addr).await {
+        Ok(report) => {
+            print!("{}", format_release_status(&report, &format!("live daemon at {addr}")));
+        }
+        Err(e) => {
+            let report = offline_release_report(Path::new(dir), &cfg);
+            let source = format!(
+                "local files — демон на {addr} не ответил на /api/release/status ({})",
+                short_error(&e)
+            );
+            print!("{}", format_release_status(&report, &source));
+        }
+    }
+    Ok(())
+}
+
+/// 8c-2: build the same `ReleaseStatusReport` from local files only — no
+/// network, no daemon, no panics. Used when the daemon is unreachable or
+/// too old for `/api/release/status`: own block from `update-state.json`
+/// (absent → a fresh Idle document, exactly what the daemon's
+/// `publish_relstat` publishes for such a node; unreadable/malformed →
+/// `None`, never an error), latest from the verified release cache. Peers
+/// are NOT invented here — their relstat lives only in the daemon, so the
+/// node list is this node alone.
+pub fn offline_release_report(
+    dir: &Path,
+    cfg: &NetworkConfig,
+) -> crate::release::ReleaseStatusReport {
+    let loaded = crate::release::load_update_config(dir);
+    let pubkey = crate::release::release_pubkey().ok().flatten();
+    let ann = crate::release::load_release_cache(dir, pubkey.as_ref());
+    let latest = crate::release::latest_release_version(ann.as_ref(), pubkey.as_ref());
+    let key_id = pubkey.as_ref().map(crate::release::key_id);
+    let own = crate::release::load_own_status(dir, &loaded.config)
+        .ok()
+        .map(|(rs, st)| crate::release::own_release_block(&rs, &st, latest.as_ref(), key_id));
+    let self_name = cfg
+        .nodes
+        .iter()
+        .find(|n| n.id == cfg.self_id)
+        .map(|n| n.name.clone())
+        .unwrap_or_else(|| cfg.self_name.clone());
+    crate::release::build_release_report(
+        &[(cfg.self_id, self_name)],
+        cfg.self_id,
+        own.as_ref(),
+        &[],
+        latest.as_ref(),
+        &std::collections::HashMap::new(),
+    )
+}
+
+/// 8c-2: render a `ReleaseStatusReport` as the text `echoeye release status`
+/// prints — the own-node block, the table of nodes and the totals line; the
+/// same data as `/api/health`, nothing is computed here. Pure and
+/// deterministic: every line ends with `\n`, no line ends with a space,
+/// an absent version prints as `-`, enums use their wire spellings.
+pub fn format_release_status(
+    report: &crate::release::ReleaseStatusReport,
+    source_line: &str,
+) -> String {
+    let mut out = format!("source: {source_line}\n");
+    match report.own.as_ref() {
+        Some(o) => push_own_block(&mut out, o),
+        None => out.push_str(OWN_MISSING),
+    }
+    push_nodes_table(&mut out, &report.nodes);
+    out.push_str(&format!(
+        "latest {}, отстали {}, провалов {}\n",
+        version_text(report.latest.as_ref()),
+        report.behind_count,
+        report.failed_count
+    ));
+    out
+}
+
+/// Own-node block of the report: five lines, continuation lines indented
+/// to the width of `own: ` (5 spaces); absent versions/attempts → `-`.
+fn push_own_block(out: &mut String, o: &crate::release::ReleaseOwnBlock) {
+    let pending = o
+        .pending
+        .as_ref()
+        .map(|p| p.version.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    out.push_str(&format!(
+        "own: running {}  latest {}  state {}\n",
+        o.running,
+        version_text(o.latest.as_ref()),
+        enum_text(&o.state)
+    ));
+    out.push_str(&format!(
+        "     target {}  previous {}  pending {}\n",
+        version_text(o.target.as_ref()),
+        version_text(o.previous.as_ref()),
+        pending
+    ));
+    out.push_str(&format!(
+        "     mode {}  wave {}  have {}  key {}\n",
+        enum_text(&o.mode),
+        o.wave,
+        join_versions(&o.have),
+        dash_if_empty(o.key_id.clone())
+    ));
+    match o.attempt.as_ref() {
+        Some(a) => out.push_str(&format!(
+            "     attempt {}: {}\n",
+            a.version,
+            enum_text(&a.outcome)
+        )),
+        None => out.push_str("     attempt -\n"),
+    }
+    out.push_str(&format!(
+        "     waits: {}\n",
+        dash_if_empty(o.wait_reason.clone())
+    ));
+}
+
+/// Nodes table: header in the layout of (д), one row per node in report
+/// order (`*` marks this node; flags `[отстала]`/`[провал]` go after the
+/// waits column). An empty report prints a one-line note instead.
+fn push_nodes_table(out: &mut String, nodes: &[crate::release::ReleaseNodeRow]) {
+    if nodes.is_empty() {
+        out.push_str("nodes: (нет данных ни по одной ноде)\n");
+        return;
+    }
+    out.push_str("nodes:\n");
+    out.push_str(&format!(
+        "  {:>3}  {:<16}  {:<18}  {:<6}  {:<4}  {:<20}  {}\n",
+        "id", "name", "version", "mode", "wave", "attempt", "waits"
+    ));
+    for r in nodes {
+        let mut name = r.name.clone();
+        if r.is_self {
+            name.push('*');
+        }
+        let mode = r
+            .mode
+            .as_ref()
+            .map(enum_text)
+            .unwrap_or_else(|| "-".to_string());
+        let wave = r.wave.map(|w| w.to_string()).unwrap_or_else(|| "-".to_string());
+        let attempt = r
+            .attempt
+            .as_ref()
+            .map(|a| format!("{}: {}", a.version, enum_text(&a.outcome)))
+            .unwrap_or_else(|| "-".to_string());
+        let mut flags = String::new();
+        if r.behind {
+            flags.push_str("  [отстала]");
+        }
+        if r.failed {
+            flags.push_str("  [провал]");
+        }
+        out.push_str(&format!(
+            "  {:>3}  {:<16}  {:<18}  {:<6}  {:<4}  {:<20}  {}{}\n",
+            r.id,
+            name,
+            r.version,
+            mode,
+            wave,
+            attempt,
+            dash_if_empty(r.wait_reason.clone()),
+            flags
+        ));
+    }
+}
+
+/// No own block at all: the update loop has not published anything yet, or
+/// `update-state.json` is unreadable.
+const OWN_MISSING: &str =
+    "own: (нет данных — update-луп ещё ничего не опубликовал или update-state.json не читается)\n";
+
+/// Wire spelling of a serde enum (`auto`/`staged`/`manual`, `idle`/`waiting`,
+/// `healthy`/`rolled-back`/`failed`); anything that does not serialise to a
+/// string prints as `-`.
+fn enum_text<T: serde::Serialize>(v: &T) -> String {
+    match serde_json::to_value(v) {
+        Ok(serde_json::Value::String(s)) => s,
+        _ => "-".to_string(),
+    }
+}
+
+/// `Some(version)` → its text, `None` → `-`.
+fn version_text(v: Option<&semver::Version>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_else(|| "-".to_string())
+}
+
+/// Versions joined with ", "; an empty list prints as `-`.
+fn join_versions(have: &[semver::Version]) -> String {
+    if have.is_empty() {
+        "-".to_string()
+    } else {
+        have.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// Some(non-empty) text as is, otherwise `-` — so no line ends with a space.
+fn dash_if_empty(s: Option<String>) -> String {
+    s.filter(|s| !s.is_empty()).unwrap_or_else(|| "-".to_string())
+}
+
+/// First line of an error (anyhow `{:#}` chain), at most 160 characters —
+/// it has to fit on the single `source:` line.
+fn short_error(e: &anyhow::Error) -> String {
+    let text = format!("{e:#}");
+    let first = text.split('\n').next().unwrap_or("");
+    first.chars().take(160).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1528,5 +1746,183 @@ mod tests {
         assert_eq!(mask_topic("abcd"), "abc…");
         assert_eq!(mask_topic("abc"), "abc");
         assert_eq!(mask_topic(""), "");
+    }
+
+    // ---------- Stage 8c-2: release status CLI ----------
+    use std::collections::HashMap;
+
+    fn v(s: &str) -> semver::Version {
+        semver::Version::parse(s).unwrap()
+    }
+
+    #[test]
+    fn release_status_text_without_own_and_nodes() {
+        // Nothing published yet and no neighbours: the two placeholder
+        // lines plus the totals line — nothing else.
+        let report = crate::release::build_release_report(&[], 1, None, &[], None, &HashMap::new());
+        assert_eq!(
+            format_release_status(&report, "x"),
+            concat!(
+                "source: x\n",
+                "own: (нет данных — update-луп ещё ничего не опубликовал или update-state.json не читается)\n",
+                "nodes: (нет данных ни по одной ноде)\n",
+                "latest -, отстали 0, провалов 0\n",
+            )
+        );
+    }
+
+    /// Own block of the (е) example: node 1 on 0.2.1, waiting for wave 0,
+    /// with a rolled-back 0.3.0 attempt behind it.
+    fn sample_own() -> crate::release::ReleaseOwnBlock {
+        crate::release::ReleaseOwnBlock {
+            running: v("0.2.1"),
+            latest: Some(v("0.3.0")),
+            state: crate::release::ReleaseState::Waiting,
+            target: Some(v("0.3.0")),
+            previous: Some(v("0.2.0")),
+            pending: None,
+            mode: crate::release::UpdateMode::Auto,
+            wave: 1,
+            have: vec![v("0.2.0"), v("0.2.1")],
+            attempt: Some(crate::release::NodeAttempt {
+                version: v("0.3.0"),
+                outcome: crate::release::AttemptOutcome::RolledBack,
+            }),
+            wait_reason: Some("жду волну 0".into()),
+            key_id: Some("1a2b3c4d".into()),
+        }
+    }
+
+    /// Peer 2 of the (е) example: healthy on 0.3.0, wave 2, no waits.
+    fn sample_peers() -> Vec<crate::release::PeerRelstat> {
+        vec![crate::release::PeerRelstat::new(
+            "2",
+            &crate::release::NodeReleaseStatus {
+                running: v("0.3.0"),
+                have: vec![],
+                mode: crate::release::UpdateMode::Auto,
+                wave: 2,
+                attempt: Some(crate::release::NodeAttempt {
+                    version: v("0.3.0"),
+                    outcome: crate::release::AttemptOutcome::Healthy,
+                }),
+                wait_reason: None,
+            },
+        )]
+    }
+
+    #[test]
+    fn release_status_text_own_block_rows_and_totals() {
+        let latest = v("0.3.0");
+        let own = sample_own();
+        let peers = sample_peers();
+        let nodes = vec![
+            (1, "d1337".to_string()),
+            (2, "vps2".to_string()),
+            (5, "laptop".to_string()),
+        ];
+        let report =
+            crate::release::build_release_report(&nodes, 1, Some(&own), &peers, Some(&latest), &HashMap::new());
+        let text = format_release_status(&report, "live daemon at 127.0.0.1:8688");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 12, "{text}");
+        assert_eq!(lines[0], "source: live daemon at 127.0.0.1:8688");
+        assert_eq!(lines[1], "own: running 0.2.1  latest 0.3.0  state waiting");
+        assert_eq!(lines[2], "     target 0.3.0  previous 0.2.0  pending -");
+        assert_eq!(lines[3], "     mode auto  wave 1  have 0.2.0, 0.2.1  key 1a2b3c4d");
+        assert_eq!(lines[4], "     attempt 0.3.0: rolled-back");
+        assert_eq!(lines[5], "     waits: жду волну 0");
+        assert_eq!(lines[6], "nodes:");
+        assert!(lines[7].starts_with("  ") && lines[7].ends_with("waits"), "{text}");
+        assert!(lines[8].starts_with("    1  d1337* "), "{text}");
+        assert!(lines[8].contains("0.2.1 "), "{text}");
+        assert!(lines[8].contains("0.3.0: rolled-back"), "{text}");
+        assert!(lines[8].contains("жду волну 0"), "{text}");
+        assert!(lines[8].ends_with("[отстала]  [провал]"), "{text}");
+        assert!(lines[9].starts_with("    2  vps2 "), "{text}");
+        assert!(lines[9].contains("0.3.0: healthy"), "{text}");
+        assert!(!lines[9].contains('['), "{text}");
+        assert!(lines[10].starts_with("    5  laptop "), "{text}");
+        assert!(lines[10].contains("legacy (<0.3.0)"), "{text}");
+        assert!(lines[10].ends_with("[отстала]"), "{text}");
+        assert!(!lines[10].contains("провал"), "{text}");
+        assert_eq!(lines[11], "latest 0.3.0, отстали 2, провалов 1");
+        assert!(text.ends_with('\n'));
+        assert!(lines.iter().all(|l| *l == l.trim_end()), "{text}");
+    }
+
+    #[test]
+    fn release_status_offline_report_reads_local_files() {
+        let cfg = NetworkConfig::bootstrap("s".into(), "n1".into());
+        let dir = tmp("release-offline");
+        cfg.save(&dir.join("network.toml")).unwrap();
+        // (а) the daemon has not written anything yet: `load_update_state`
+        // yields a fresh Idle document (the daemon's own `publish_relstat`
+        // publishes the same for such a node), so the own block is Idle on
+        // the running version and this node is the single self row; latest
+        // is unknown, nobody is behind or failed — well-formed, no panic.
+        let r = offline_release_report(&dir, &cfg);
+        assert!(r.latest.is_none());
+        let own = r.own.as_ref().unwrap();
+        assert!(own.state == crate::release::ReleaseState::Idle);
+        assert!(own.latest.is_none());
+        assert_eq!(own.running.to_string(), env!("CARGO_PKG_VERSION"));
+        assert_eq!(r.nodes.len(), 1);
+        assert!(r.nodes[0].is_self);
+        assert_eq!(r.nodes[0].version, env!("CARGO_PKG_VERSION"));
+        assert_eq!((r.behind_count, r.failed_count), (0, 0));
+        // (б) a state file exists: own block is Idle on the running version
+        // and this node is the single self row; nothing is behind or failed.
+        crate::release::save_update_state(&dir, &crate::release::UpdateState::new(0)).unwrap();
+        let r = offline_release_report(&dir, &cfg);
+        let own = r.own.as_ref().unwrap();
+        assert!(own.state == crate::release::ReleaseState::Idle);
+        assert_eq!(own.running.to_string(), env!("CARGO_PKG_VERSION"));
+        assert_eq!(r.nodes.len(), 1);
+        assert!(r.nodes[0].is_self);
+        assert_eq!(r.nodes[0].version, env!("CARGO_PKG_VERSION"));
+        assert_eq!((r.behind_count, r.failed_count), (0, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn release_status_cli_offline_path_is_ok() {
+        // Port 1: instant connection refusal (as in the status test above),
+        // so the command takes its offline path — and must still exit 0
+        // (DECISIONS §8: exit code is 0 always, a dead daemon is not an error).
+        let mut cfg = NetworkConfig::bootstrap("s".into(), "n1".into());
+        cfg.net.listen_port = 1;
+        let dir = tmp("release-cli-offline");
+        cfg.save(&dir.join("network.toml")).unwrap();
+        assert!(
+            release_status(dir.to_str().unwrap()).await.is_ok(),
+            "without a daemon the command must succeed via the offline report"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn release_status_row_shows_clarified_legacy_version() {
+        // A legacy node (no relstat) whose version was clarified elsewhere
+        // shows "0.2.0 (legacy)" instead of the generic placeholder and is
+        // behind latest; no own block here at all.
+        let latest = v("0.3.0");
+        let report = crate::release::build_release_report(
+            &[(5, "laptop".to_string())],
+            1,
+            None,
+            &[],
+            Some(&latest),
+            &HashMap::from([(5, "0.2.0".to_string())]),
+        );
+        let text = format_release_status(&report, "x");
+        let lines = text.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 6, "{text}");
+        assert!(lines[1].starts_with("own: (нет данных"));
+        assert_eq!(lines[2], "nodes:");
+        assert!(lines[4].starts_with("    5  laptop "), "{lines:?}");
+        assert!(lines[4].contains("0.2.0 (legacy)"), "{lines:?}");
+        assert!(lines[4].ends_with("[отстала]"), "{lines:?}");
+        assert_eq!(lines[5], "latest 0.3.0, отстали 1, провалов 0");
     }
 }

@@ -74,6 +74,21 @@ enum Commands {
         #[arg(default_value = ".")]
         dir: String,
     },
+    /// Release management: `status` now; mode/pin/apply/unblock/publish arrive in stages 9-10
+    Release {
+        #[command(subcommand)]
+        command: ReleaseCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReleaseCommands {
+    /// Show the release status of this node and its neighbours
+    Status {
+        /// Directory containing network.toml
+        #[arg(default_value = ".")]
+        dir: String,
+    },
 }
 
 #[tokio::main]
@@ -93,5 +108,8 @@ async fn main() -> anyhow::Result<()> {
             echoeye::cli::channel_set(&dir, &url, &topic, priority_down, priority_recovered).await
         }
         Commands::ChannelClear { dir } => echoeye::cli::channel_clear(&dir).await,
+        Commands::Release { command } => match command {
+            ReleaseCommands::Status { dir } => echoeye::cli::release_status(&dir).await,
+        },
     }
 }
