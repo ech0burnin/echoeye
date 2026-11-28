@@ -13,6 +13,8 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::path::Path;
 
 /// Current manifest schema version (the `format` field). An unknown value
 /// rejects the manifest (`blocked: unknown format <n>`).
@@ -189,6 +191,171 @@ pub fn verify_manifest(
 pub fn verify_with_baked_key(payload: &str, sig: &str) -> Result<ReleaseManifest> {
     let pubkey = release_pubkey()?;
     verify_manifest(payload, sig, pubkey.as_ref())
+}
+
+// ---------- gossip merge + release.json cache (stage 3) ----------
+
+/// The baked-in release pubkey as a plain `Option` — what `NodeState` holds
+/// for verifying incoming releases. `Ok(Some(k))` → `Some(k)`; `Ok(None)`
+/// (built without `ECHOEYE_RELEASE_PUBKEY`: dev and test builds) → `None`;
+/// a key that is present but malformed → `None` + `error!` — never panic,
+/// never trust. Fail-closed: with `None`, [`merge_release`] rejects all.
+pub fn baked_pubkey_or_none() -> Option<VerifyingKey> {
+    match release_pubkey() {
+        Ok(key) => key,
+        Err(e) => {
+            tracing::error!(error = %e, "baked release pubkey is malformed, releases disabled");
+            None
+        }
+    }
+}
+
+/// Deserialize the gossip `release` field leniently (same shape as
+/// `channels::deserialize_channels_gossip`): an absent field is `None`, and a
+/// present value that does not decode into a [`ReleaseAnnounce`] — a future
+/// wire shape from a newer binary, a bare number, a broken object — becomes
+/// `None` too instead of failing the WHOLE topology message. The release
+/// simply re-arrives once this node is upgraded. No crypto here: the
+/// signature is checked on merge ([`merge_release`]), never while decoding.
+pub fn deserialize_release_gossip<'de, D>(d: D) -> Result<Option<ReleaseAnnounce>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(d)?;
+    match raw {
+        None => Ok(None),
+        Some(v) => match serde_json::from_value::<ReleaseAnnounce>(v) {
+            Ok(ann) => Ok(Some(ann)),
+            Err(e) => {
+                tracing::debug!(error = %e, "ignoring undecodable release announce");
+                Ok(None)
+            }
+        },
+    }
+}
+
+/// Outcome of [`merge_release`] — a pure decision; the caller
+/// (`NodeState::apply_release`) owns logging and persistence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseMerge {
+    /// Fail-closed: no key, bad signature, payload not a manifest, unknown
+    /// `format`, or `version` not semver. Store nothing, relay nothing. The
+    /// string is the reason (the verify error text) for the debug log.
+    Reject(String),
+    /// No local release, or incoming version strictly greater: replace local.
+    Replace,
+    /// Same version, byte-identical payload: no-op.
+    Same,
+    /// Same version, other payload bytes — a re-signed release under the same
+    /// version (forbidden). Keep the local one; the caller warns.
+    SameVersionOtherPayload,
+    /// Incoming version lower: ignore. No LWW by clock, ever.
+    Lower,
+}
+
+/// Pure merge decision for an incoming announce against the local one
+/// (DECISIONS.md §1: strictly forward by semver). The verifying key is a
+/// parameter on purpose — tests pass a test key, production passes the baked
+/// key. Verification comes FIRST: a `Reject` never depends on the version
+/// comparison, so an untrusted announce is dropped even when it is "lower".
+///
+/// The local announce is not re-verified (it was verified when accepted via
+/// `apply_release` and when loaded via [`load_release_cache`]); only its
+/// version is parsed. Should the local payload not parse (impossible through
+/// the public API), a VERIFIED incoming beats it → `Replace`.
+pub fn merge_release(
+    local: Option<&ReleaseAnnounce>,
+    incoming: &ReleaseAnnounce,
+    pubkey: Option<&VerifyingKey>,
+) -> ReleaseMerge {
+    let manifest = match verify_manifest(&incoming.payload, &incoming.sig, pubkey) {
+        Ok(m) => m,
+        Err(e) => return ReleaseMerge::Reject(e.to_string()),
+    };
+    let incoming_version = match semver::Version::parse(&manifest.version) {
+        Ok(v) => v,
+        Err(e) => {
+            return ReleaseMerge::Reject(format!(
+                "release version {:?} is not semver: {e}",
+                manifest.version
+            ))
+        }
+    };
+    let Some(local) = local else {
+        return ReleaseMerge::Replace;
+    };
+    let Ok(local_version) = payload_semver(&local.payload) else {
+        return ReleaseMerge::Replace;
+    };
+    match incoming_version.cmp(&local_version) {
+        Ordering::Greater => ReleaseMerge::Replace,
+        Ordering::Less => ReleaseMerge::Lower,
+        Ordering::Equal if incoming.payload == local.payload => ReleaseMerge::Same,
+        Ordering::Equal => ReleaseMerge::SameVersionOtherPayload,
+    }
+}
+
+/// `payload` → manifest → its `version` as semver. For an already verified
+/// local announce inside [`merge_release`].
+fn payload_semver(payload: &str) -> Result<semver::Version> {
+    let manifest: ReleaseManifest =
+        serde_json::from_str(payload).context("release payload is not a valid manifest")?;
+    semver::Version::parse(&manifest.version)
+        .with_context(|| format!("release version {:?} is not semver", manifest.version))
+}
+
+/// Cache file for the last accepted release, next to network.toml and
+/// `channel.json`. Holds the signed envelope `{payload, sig}` — never a parsed
+/// manifest — so the signature is re-checked on every load.
+pub const RELEASE_CACHE_FILENAME: &str = "release.json";
+
+/// Persist `ann` to `dir/release.json` atomically (tmp + rename, like
+/// `channels::save_cache`). Only called for a verified announce that won the
+/// merge (`Replace`). The `Err` goes to the caller, which logs a warn — a
+/// failed cache write is never fatal: gossip re-delivers the release.
+pub fn save_release_cache(dir: &Path, ann: &ReleaseAnnounce) -> Result<()> {
+    let path = dir.join(RELEASE_CACHE_FILENAME);
+    let tmp = dir.join(format!("{RELEASE_CACHE_FILENAME}.tmp"));
+    let json = serde_json::to_string_pretty(ann).context("serialise release cache")?;
+    std::fs::write(&tmp, json).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("rename to {}", path.display()))?;
+    Ok(())
+}
+
+/// Load `dir/release.json`. Missing file → `None` (fresh node). A present file
+/// is ALWAYS re-verified with `verify_manifest(payload, sig, pubkey)`; any
+/// failure — unreadable file, not an envelope, tampered payload, bad
+/// signature, unknown `format`, or no key at all (dev build) — is `None` +
+/// debug log. Fail-closed: an unverified cache entry never reaches
+/// `NodeState::release`. `pubkey` is a parameter so this is testable.
+pub fn load_release_cache(dir: &Path, pubkey: Option<&VerifyingKey>) -> Option<ReleaseAnnounce> {
+    let path = dir.join(RELEASE_CACHE_FILENAME);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::debug!(error = %e, path = %path.display(), "release cache unreadable, ignored");
+            return None;
+        }
+    };
+    let ann: ReleaseAnnounce = match serde_json::from_str(&text) {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::debug!(
+                error = %e,
+                path = %path.display(),
+                "release cache is not an announce envelope, ignored"
+            );
+            return None;
+        }
+    };
+    match verify_manifest(&ann.payload, &ann.sig, pubkey) {
+        Ok(_) => Some(ann),
+        Err(e) => {
+            tracing::debug!(error = %e, path = %path.display(), "release cache failed verification, ignored");
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -490,5 +657,155 @@ mod tests {
                 assert_eq!(hex::encode(vk.to_bytes()), hex_key.trim().to_ascii_lowercase());
             }
         }
+    }
+
+    // ---------- stage 3: merge + release.json cache ----------
+
+    /// `sample_manifest()` with `key_id` of `key` and the given version,
+    /// signed with `key`.
+    fn signed_with_version(key: &SigningKey, version: &str) -> ReleaseAnnounce {
+        let mut m = sample_manifest();
+        m.key_id = key_id(&key.verifying_key());
+        m.version = version.into();
+        sign_manifest(&m, key).unwrap()
+    }
+
+    #[test]
+    fn release_merge_none_local_replaces() {
+        let key = test_signing_key();
+        let ann = signed_sample(&key);
+        assert_eq!(
+            merge_release(None, &ann, Some(&key.verifying_key())),
+            ReleaseMerge::Replace
+        );
+        // ... but never without a key: fail-closed even with no local state
+        assert!(matches!(merge_release(None, &ann, None), ReleaseMerge::Reject(_)));
+    }
+
+    #[test]
+    fn release_merge_strictly_forward_by_semver() {
+        let key = test_signing_key();
+        let pubkey = key.verifying_key();
+        let v030 = signed_with_version(&key, "0.3.0");
+        let v031 = signed_with_version(&key, "0.3.1");
+        assert_eq!(merge_release(Some(&v030), &v031, Some(&pubkey)), ReleaseMerge::Replace);
+        assert_eq!(merge_release(Some(&v031), &v030, Some(&pubkey)), ReleaseMerge::Lower);
+        // identical announce re-delivered by gossip: no-op
+        assert_eq!(merge_release(Some(&v030), &v030, Some(&pubkey)), ReleaseMerge::Same);
+    }
+
+    #[test]
+    fn release_merge_same_version_other_payload_keeps_local() {
+        let key = test_signing_key();
+        let pubkey = key.verifying_key();
+        let a = signed_with_version(&key, "0.3.0");
+        // Same version, other content (size bump), re-signed with the same key.
+        let mut m = sample_manifest();
+        m.key_id = key_id(&pubkey);
+        m.artifacts[0].size += 1;
+        let b = sign_manifest(&m, &key).unwrap();
+        assert_ne!(a.payload, b.payload);
+        assert_eq!(
+            merge_release(Some(&a), &b, Some(&pubkey)),
+            ReleaseMerge::SameVersionOtherPayload
+        );
+    }
+
+    #[test]
+    fn release_merge_rejects_untrusted_and_malformed() {
+        let key = test_signing_key();
+        let pubkey = key.verifying_key();
+        let good = signed_sample(&key);
+
+        // bad signature
+        let mut bad_sig = good.clone();
+        bad_sig.sig = "00".repeat(64);
+        assert!(matches!(merge_release(None, &bad_sig, Some(&pubkey)), ReleaseMerge::Reject(_)));
+
+        // signed by a foreign key — even with a HIGHER version: verify first
+        let foreign = signed_with_version(&test_signing_key(), "9.9.9");
+        assert!(matches!(merge_release(Some(&good), &foreign, Some(&pubkey)), ReleaseMerge::Reject(_)));
+
+        // no key at all (dev build): fail-closed
+        assert!(matches!(merge_release(None, &good, None), ReleaseMerge::Reject(_)));
+
+        // version is not semver
+        let not_semver = signed_with_version(&key, "not-semver");
+        assert!(matches!(
+            merge_release(None, &not_semver, Some(&pubkey)),
+            ReleaseMerge::Reject(r) if r.contains("not semver")
+        ));
+
+        // signed garbage instead of a manifest
+        let garbage = ReleaseAnnounce {
+            payload: "this is not json".into(),
+            sig: sign_payload("this is not json", &key),
+        };
+        assert!(matches!(merge_release(None, &garbage, Some(&pubkey)), ReleaseMerge::Reject(_)));
+
+        // unknown format (sign_manifest refuses it on purpose: sign directly)
+        let mut m = sample_manifest();
+        m.key_id = key_id(&pubkey);
+        m.format = 2;
+        let payload = m.to_payload().unwrap();
+        let fmt2 = ReleaseAnnounce { sig: sign_payload(&payload, &key), payload };
+        assert!(matches!(merge_release(None, &fmt2, Some(&pubkey)), ReleaseMerge::Reject(_)));
+
+        // local payload not parsable (impossible via the public API): a
+        // VERIFIED incoming wins
+        let junk_local = ReleaseAnnounce { payload: "junk".into(), sig: String::new() };
+        assert_eq!(merge_release(Some(&junk_local), &good, Some(&pubkey)), ReleaseMerge::Replace);
+    }
+
+    #[test]
+    fn release_cache_roundtrip_reverifies_on_load() {
+        let key = test_signing_key();
+        let pubkey = key.verifying_key();
+        let ann = signed_sample(&key);
+        let dir = std::env::temp_dir().join(format!("em-release-cache-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(dir.join(RELEASE_CACHE_FILENAME));
+
+        // missing file = fresh node
+        assert!(load_release_cache(&dir, Some(&pubkey)).is_none());
+
+        save_release_cache(&dir, &ann).unwrap();
+        assert!(dir.join(RELEASE_CACHE_FILENAME).is_file());
+        assert!(
+            !dir.join(format!("{RELEASE_CACHE_FILENAME}.tmp")).exists(),
+            "tmp renamed away"
+        );
+        assert_eq!(load_release_cache(&dir, Some(&pubkey)).as_ref(), Some(&ann));
+
+        // On disk it is the envelope (payload stays a string), not a manifest.
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(RELEASE_CACHE_FILENAME)).unwrap())
+                .unwrap();
+        assert_eq!(raw["payload"], ann.payload);
+        assert_eq!(raw["sig"], ann.sig);
+
+        // Same valid file, but no key (dev build) / a foreign key: refused.
+        assert!(load_release_cache(&dir, None).is_none());
+        assert!(load_release_cache(&dir, Some(&test_signing_key().verifying_key())).is_none());
+
+        // Tampered payload on disk: refused.
+        let mut tampered = ann.clone();
+        tampered.payload = tampered.payload.replace("7340032", "7340033");
+        assert_ne!(tampered.payload, ann.payload);
+        save_release_cache(&dir, &tampered).unwrap();
+        assert!(load_release_cache(&dir, Some(&pubkey)).is_none());
+
+        // Not an envelope at all: refused.
+        std::fs::write(dir.join(RELEASE_CACHE_FILENAME), "{\"foo\": 1}").unwrap();
+        assert!(load_release_cache(&dir, Some(&pubkey)).is_none());
+
+        // Save into a missing dir: Err, not a panic.
+        assert!(save_release_cache(&dir.join("nope"), &ann).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_baked_pubkey_or_none_mirrors_env() {
+        assert_eq!(baked_pubkey_or_none().is_some(), RELEASE_PUBKEY_HEX.is_some());
     }
 }

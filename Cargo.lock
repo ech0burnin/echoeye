@@ -699,6 +699,7 @@ dependencies = [
  "rand 0.8.8",
  "reqwest",
  "russh",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",

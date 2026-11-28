@@ -81,6 +81,25 @@ pub async fn run(dir: &str) -> Result<()> {
             *state.channels.write().unwrap() = cached;
         }
     }
+    // Stage 3: cold-start release announce from the release.json cache in
+    // the same dir. The cache holds the SIGNED envelope and is re-verified
+    // against the baked key on load — a build without the key (dev) or a
+    // tampered file loads nothing (fail-closed); gossip re-delivers later.
+    {
+        let pubkey = *state.release_pubkey.read().unwrap();
+        if let Some(ann) = crate::release::load_release_cache(dir_path, pubkey.as_ref()) {
+            // Second verify only for the log line — cheap (one ed25519
+            // check); load_release_cache already verified these exact bytes.
+            if let Ok(m) = crate::release::verify_manifest(&ann.payload, &ann.sig, pubkey.as_ref()) {
+                tracing::info!(
+                    version = %m.version,
+                    key_id = %m.key_id,
+                    "release cache loaded"
+                );
+            }
+            *state.release.write().unwrap() = Some(ann);
+        }
+    }
 
     // M4.1-b/M4.4: the push forwarder. ALWAYS wired now — the
     // effective channel resolves per event (local [ntfy] > network
@@ -560,6 +579,7 @@ pub async fn status(dir: &str) -> Result<()> {
                 units: Vec::new(),
                 docker: Vec::new(),
                 channels: None,
+                release: None,
             },
             false,
         ),

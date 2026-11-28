@@ -77,6 +77,19 @@ pub struct NodeState {
     /// survives a cold reboot of the whole mesh, gossip alone would
     /// not (the parent is runtime-only too).
     pub channels: Arc<RwLock<ChannelState>>,
+    /// Binary releases (stage 3): the last verified release announce — the
+    /// signed envelope `{payload, sig}`, never a parsed manifest — replicated
+    /// through gossip with a strictly-forward semver merge (see
+    /// release::merge_release). Same lifecycle as `channels`: runtime-only in
+    /// memory, cached to `release.json` next to network.toml (persist_path
+    /// parent) whenever the version advances, reloaded at cold start.
+    /// `None` = this node knows no release (field stays off the wire).
+    pub release: Arc<RwLock<Option<crate::release::ReleaseAnnounce>>>,
+    /// The key incoming releases are verified against: the baked-in
+    /// `ECHOEYE_RELEASE_PUBKEY`; `None` in dev/test builds = fail-closed,
+    /// nothing is accepted or cached. Tests swap it via `set_release_pubkey`
+    /// only (cfg(test)); production never changes it after construction.
+    pub release_pubkey: Arc<RwLock<Option<ed25519_dalek::VerifyingKey>>>,
     /// M2.6: SSH fallback tunnel manager (tokio Mutex — building a tunnel
     /// is async). None when `node.key` is absent/unusable (tests, plain
     /// status runs): no node gets a tunnel, behavior is M2.5-identical.
@@ -108,6 +121,8 @@ impl NodeState {
             ssh_matrix: Arc::new(RwLock::new(HashMap::new())),
             docker: Arc::new(RwLock::new(HashMap::new())),
             channels: Arc::new(RwLock::new(ChannelState::unknown())),
+            release: Arc::new(RwLock::new(None)),
+            release_pubkey: Arc::new(RwLock::new(crate::release::baked_pubkey_or_none())),
             tunnels: tokio::sync::Mutex::new(None),
             events,
         }
@@ -128,6 +143,8 @@ impl NodeState {
             ssh_matrix: Arc::new(RwLock::new(HashMap::new())),
             docker: Arc::new(RwLock::new(HashMap::new())),
             channels: Arc::new(RwLock::new(ChannelState::unknown())),
+            release: Arc::new(RwLock::new(None)),
+            release_pubkey: Arc::new(RwLock::new(crate::release::baked_pubkey_or_none())),
             tunnels: tokio::sync::Mutex::new(None),
             events,
         }
@@ -206,6 +223,70 @@ impl NodeState {
         true
     }
 
+    /// Stage 3: merge an inbound release announce — verified first, then
+    /// strictly forward by semver (see release::merge_release). `Replace`
+    /// stores it in `self.release` and refreshes the `release.json` cache
+    /// next to network.toml (persist_path parent; persist_path None in tests
+    /// = no file). `SameVersionOtherPayload` (a re-signed release under the
+    /// same version) is a warn, local state kept; Reject / Lower are a no-op
+    /// with a debug log, Same is a plain no-op. `None` incoming (peer has no
+    /// release / undecodable field) never clears local state. Returns whether
+    /// the local release advanced.
+    pub fn apply_release(&self, incoming: Option<&crate::release::ReleaseAnnounce>) -> bool {
+        let Some(incoming) = incoming else { return false };
+        // Copy the key out and drop the read guard BEFORE taking the write
+        // lock (VerifyingKey is Copy; never hold two guards here).
+        let pubkey = *self.release_pubkey.read().unwrap();
+        let mut local = self.release.write().unwrap();
+        match crate::release::merge_release(local.as_ref(), incoming, pubkey.as_ref()) {
+            crate::release::ReleaseMerge::Replace => {
+                *local = Some(incoming.clone());
+                if let Some(path) = &self.persist_path {
+                    if let Some(dir) = path.parent() {
+                        if let Err(e) = crate::release::save_release_cache(dir, incoming) {
+                            tracing::warn!(error = %e, "release cache write failed");
+                        }
+                    }
+                }
+                // Already verified and parsed by merge_release; this is for
+                // the log line only (the manifest carries no secrets).
+                if let Ok(m) =
+                    serde_json::from_str::<crate::release::ReleaseManifest>(&incoming.payload)
+                {
+                    tracing::info!(
+                        version = %m.version,
+                        key_id = %m.key_id,
+                        "release announce accepted"
+                    );
+                }
+                true
+            }
+            crate::release::ReleaseMerge::SameVersionOtherPayload => {
+                tracing::warn!(
+                    "incoming release has the same version but a different payload; keeping local"
+                );
+                false
+            }
+            crate::release::ReleaseMerge::Reject(reason) => {
+                tracing::debug!(reason = %reason, "incoming release rejected");
+                false
+            }
+            crate::release::ReleaseMerge::Lower => {
+                tracing::debug!("incoming release version is lower than local; ignoring");
+                false
+            }
+            crate::release::ReleaseMerge::Same => false,
+        }
+    }
+
+    /// Tests only: the dev/test build carries no baked release key, so every
+    /// incoming release would be rejected (`no release key`). Compiled into
+    /// the test binary alone — in production the key is fixed at build time.
+    #[cfg(test)]
+    pub fn set_release_pubkey(&self, key: Option<ed25519_dalek::VerifyingKey>) {
+        *self.release_pubkey.write().unwrap() = key;
+    }
+
     /// Atomically persist the current config view (tmp file + rename).
     /// Best-effort: persistence failure is logged, never fatal.
     pub fn persist(&self) {
@@ -248,6 +329,10 @@ impl NodeState {
             let c = self.channels.read().unwrap();
             (c.version > 0).then(|| c.clone())
         };
+        // Stage 3: the signed release envelope rides every snapshot once we
+        // know one; None stays off the wire (skip rule), so snapshots of
+        // nodes without a release are byte-identical to pre-stage-3.
+        let release = self.release.read().unwrap().clone();
         GossipMessage {
             from: g.self_id,
             revision: g.revision,
@@ -259,6 +344,7 @@ impl NodeState {
             units: self.units.read().unwrap().clone(),
             docker,
             channels,
+            release,
         }
     }
 }
@@ -304,6 +390,20 @@ pub struct GossipMessage {
         deserialize_with = "crate::channels::deserialize_channels_gossip"
     )]
     pub channels: Option<ChannelState>,
+    /// Binary release announce: the SIGNED envelope `{payload, sig}` from the
+    /// publisher, relayed as-is — never a parsed manifest, the verifier
+    /// checks the exact bytes (release.rs). Same old-wire safety as
+    /// channels: old binaries ignore the field, our default for an absent
+    /// field is None (no-op merge), and it is decoded leniently so an
+    /// unknown shape from a newer binary becomes None instead of failing
+    /// the whole topology message (see release::deserialize_release_gossip).
+    /// Verification happens on merge (NodeState::apply_release), not here.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::release::deserialize_release_gossip"
+    )]
+    pub release: Option<crate::release::ReleaseAnnounce>,
 }
 
 /// One liveness observation: node `id` was directly reachable at `at_ms`
@@ -621,6 +721,7 @@ pub async fn gossip_round(state: &NodeState, client: &NodeClient) -> Vec<(u32, O
                 crate::sshmatrix::merge_ssh_probes(&state.ssh_matrix, &reply.ssh);
                 crate::docker::merge_docker_probes(&state.docker, &reply.docker);
                 state.apply_channel(reply.channels.as_ref());
+                state.apply_release(reply.release.as_ref());
                 merge_seen(&state.evidence, &reply.seen);
                 state.record_seen(peer_id, crate::checks::chrono_pseudo::Ts::now().unix_ms());
                 set_edge_latency(&state.cfg, self_id, peer_id, ms);
@@ -801,6 +902,7 @@ async fn gossip(
     crate::sshmatrix::merge_ssh_probes(&state.ssh_matrix, &msg.ssh);
     crate::docker::merge_docker_probes(&state.docker, &msg.docker);
     state.apply_channel(msg.channels.as_ref());
+    state.apply_release(msg.release.as_ref());
     merge_seen(&state.evidence, &msg.seen);
     state.record_seen(msg.from, crate::checks::chrono_pseudo::Ts::now().unix_ms());
     state.persist();
@@ -1117,6 +1219,7 @@ mod tests {
             ],
             edges: vec![EdgeEntry { a: 2, b: 1, latency_ms: Some(7) }],
             probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None,
+            release: None,
         };
         merge_into(&shared, &msg);
         let g = shared.read().unwrap();
@@ -1138,6 +1241,7 @@ mod tests {
             nodes: vec![NodeEntry { id: 9, name: "x".into(), public_key: None, address: None, ssh: None }],
             edges: vec![],
             probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None,
+            release: None,
         };
         merge_into(&shared, &msg);
         let g = shared.read().unwrap();
@@ -1161,6 +1265,7 @@ mod tests {
             ],
             edges: vec![EdgeEntry { a: 1, b: 2, latency_ms: None }],
             probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None,
+            release: None,
         };
         merge_into(&shared, &msg);
         let g = shared.read().unwrap();
@@ -1188,6 +1293,7 @@ mod tests {
             ],
             edges: vec![EdgeEntry { a: 2, b: 1, latency_ms: Some(12) }],
             probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None,
+            release: None,
         };
         merge_into(&shared, &msg);
         let g = shared.read().unwrap();
@@ -1217,11 +1323,11 @@ mod tests {
         let msg_a_to_b = shared_a.read().unwrap().clone();
         merge_into(
             &shared_a,
-            &GossipMessage { from: 2, revision: msg_b_to_a.revision, nodes: msg_b_to_a.nodes.clone(), edges: msg_b_to_a.edges.clone(), probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None },
+            &GossipMessage { from: 2, revision: msg_b_to_a.revision, nodes: msg_b_to_a.nodes.clone(), edges: msg_b_to_a.edges.clone(), probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None, release: None },
         );
         merge_into(
             &shared_b,
-            &GossipMessage { from: 1, revision: msg_a_to_b.revision, nodes: msg_a_to_b.nodes.clone(), edges: msg_a_to_b.edges.clone(), probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None },
+            &GossipMessage { from: 1, revision: msg_a_to_b.revision, nodes: msg_a_to_b.nodes.clone(), edges: msg_a_to_b.edges.clone(), probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None, release: None },
         );
 
         let ga = shared_a.read().unwrap();
@@ -1256,6 +1362,7 @@ mod tests {
                 nodes: vec![NodeEntry { id: 2, name: "n2".into(), public_key: None, address: None, ssh: None }],
                 edges: vec![],
             probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None,
+            release: None,
             },
         );
         state.persist();
@@ -1297,6 +1404,7 @@ mod tests {
             nodes: vec![],
             edges: vec![],
             probes: vec![], ssh: vec![], seen: vec![], units: vec![], docker: vec![], channels: None,
+            release: None,
         };
         let reply = nc.gossip(&format!("127.0.0.1:{port}"), &msg).await.unwrap();
         assert_eq!(reply.from, 1);
@@ -1703,6 +1811,7 @@ mod tests {
             probes: vec![], ssh: vec![], seen: vec![], units: vec![],
             docker: vec![docker_probe_of(2, 1_000, &["searxng"])],
             channels: None,
+            release: None,
         };
         let reply = gossip(State(state.clone()), Json(msg)).await;
         let t = state.docker.read().unwrap();
@@ -1838,6 +1947,233 @@ mod tests {
             msg.channels.is_none(),
             "unknown kind degrades to None (ignored until upgrade)"
         );
+    }
+
+    // ---------- stage 3: binary releases through gossip ----------
+
+    fn release_key() -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng)
+    }
+
+    /// A valid signed release announce for `version` (one artifact), made
+    /// with `key` — the publisher's side of the protocol.
+    fn release_announce(
+        key: &ed25519_dalek::SigningKey,
+        version: &str,
+    ) -> crate::release::ReleaseAnnounce {
+        let m = crate::release::ReleaseManifest {
+            format: crate::release::MANIFEST_FORMAT,
+            version: version.into(),
+            released_at: "2026-11-28T02:10:00Z".into(),
+            key_id: crate::release::key_id(&key.verifying_key()),
+            artifacts: vec![crate::release::PlatformArtifact {
+                target: "x86_64-unknown-linux-musl".into(),
+                file: "echoeye".into(),
+                size: 7_340_032,
+                sha256: "ab".repeat(32),
+                min_runner: "0.3.0".into(),
+            }],
+        };
+        crate::release::sign_manifest(&m, key).unwrap()
+    }
+
+    #[test]
+    fn gossip_message_without_release_field_parses() {
+        // Pre-stage-3 wire format (no release key) must stay deserializable
+        // and merge as a no-op.
+        let raw = r#"{
+            "from": 2, "revision": 1,
+            "nodes": [], "edges": [], "probes": [], "seen": []
+        }"#;
+        let msg: GossipMessage = serde_json::from_str(raw).expect("legacy message parses");
+        assert!(msg.release.is_none());
+        let state = test_state();
+        state.set_release_pubkey(Some(release_key().verifying_key()));
+        assert!(!state.apply_release(msg.release.as_ref()));
+        assert!(state.snapshot_msg().release.is_none());
+    }
+
+    #[test]
+    fn gossip_message_with_undecodable_release_degrades_to_none() {
+        // A NEWER binary gossiping another release shape — or a peer sending
+        // plain garbage — must not break topology exchange on this binary:
+        // release::deserialize_release_gossip turns it into None, the rest
+        // of the message merges as usual.
+        for raw in [
+            r#"{ "from": 2, "revision": 1, "nodes": [], "edges": [], "probes": [], "seen": [],
+                 "release": { "foo": 1 } }"#,
+            r#"{ "from": 2, "revision": 1, "nodes": [], "edges": [], "probes": [], "seen": [],
+                 "release": 5 }"#,
+            r#"{ "from": 2, "revision": 1, "nodes": [], "edges": [], "probes": [], "seen": [],
+                 "release": { "payload": "abc" } }"#,
+        ] {
+            let msg: GossipMessage =
+                serde_json::from_str(raw).expect("undecodable release must not fail the message");
+            assert!(msg.release.is_none(), "undecodable release degrades to None");
+            assert_eq!(msg.from, 2, "the rest of the message is intact");
+        }
+    }
+
+    #[test]
+    fn snapshot_msg_without_release_keeps_field_off_the_wire() {
+        // Nodes without a release must stay byte-identical to pre-stage-3
+        // snapshots: the key never appears on the wire.
+        let state = test_state();
+        let msg = state.snapshot_msg();
+        assert!(msg.release.is_none());
+        let j = serde_json::to_value(&msg).unwrap();
+        assert!(j.get("release").is_none(), "skip rule keeps None off the wire");
+        assert!(!serde_json::to_string(&msg).unwrap().contains("\"release\""));
+    }
+
+    #[test]
+    fn apply_release_accepts_verifies_and_caches_to_release_json() {
+        let dir = std::env::temp_dir().join(format!("em-release-apply-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("network.toml");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(dir.join(crate::release::RELEASE_CACHE_FILENAME));
+
+        let key = release_key();
+        let pubkey = key.verifying_key();
+        let ann = release_announce(&key, "0.3.0");
+        let cache = dir.join(crate::release::RELEASE_CACHE_FILENAME);
+
+        let state = Arc::new(NodeState::with_persist(
+            NetworkConfig::bootstrap("s".into(), "n1".into()),
+            path,
+        ));
+
+        // No key (dev build): fail-closed — nothing accepted, nothing written.
+        state.set_release_pubkey(None);
+        assert!(!state.apply_release(Some(&ann)));
+        assert!(state.snapshot_msg().release.is_none());
+        assert!(!cache.exists(), "an unverified release must never be cached");
+
+        // With the key: accepted, on the snapshot, cached, reloadable.
+        state.set_release_pubkey(Some(pubkey));
+        assert!(state.apply_release(Some(&ann)));
+        assert_eq!(state.snapshot_msg().release.as_ref(), Some(&ann));
+        assert!(cache.is_file());
+        assert_eq!(crate::release::load_release_cache(&dir, Some(&pubkey)).as_ref(), Some(&ann));
+        let j = serde_json::to_value(state.snapshot_msg()).unwrap();
+        assert_eq!(j["release"]["payload"], json!(ann.payload));
+        assert_eq!(j["release"]["sig"], json!(ann.sig));
+
+        // Same version re-delivered by gossip: no-op, state untouched.
+        assert!(!state.apply_release(Some(&ann)));
+        assert_eq!(state.snapshot_msg().release.as_ref(), Some(&ann));
+        // None incoming (peer without a release) never clears local state.
+        assert!(!state.apply_release(None));
+        assert_eq!(state.snapshot_msg().release.as_ref(), Some(&ann));
+
+        // Tampered cache file: load refuses it (payload bytes re-verified).
+        let mut tampered = ann.clone();
+        tampered.payload = tampered.payload.replace("7340032", "7340033");
+        assert_ne!(tampered.payload, ann.payload);
+        crate::release::save_release_cache(&dir, &tampered).unwrap();
+        assert!(crate::release::load_release_cache(&dir, Some(&pubkey)).is_none());
+        // Same file, no key: refused too.
+        crate::release::save_release_cache(&dir, &ann).unwrap();
+        assert!(crate::release::load_release_cache(&dir, None).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_release_without_persist_path_skips_cache() {
+        // Plain in-memory state (tests, no persist_path) and a verified
+        // release: accepted, nothing to write, no panic.
+        let state = test_state();
+        let key = release_key();
+        state.set_release_pubkey(Some(key.verifying_key()));
+        assert!(state.apply_release(Some(&release_announce(&key, "0.3.0"))));
+    }
+
+    #[test]
+    fn release_propagates_through_snapshots_both_ways() {
+        let key = release_key();
+        let ann = release_announce(&key, "0.3.0");
+        let a = test_state();
+        let b = test_state();
+        a.set_release_pubkey(Some(key.verifying_key()));
+        b.set_release_pubkey(Some(key.verifying_key()));
+        assert!(a.apply_release(Some(&ann)));
+
+        // A's snapshot -> B (push and pull carry the same snapshot shape)
+        let from_a = a.snapshot_msg();
+        assert_eq!(from_a.release.as_ref(), Some(&ann));
+        assert!(b.apply_release(from_a.release.as_ref()));
+        assert_eq!(b.snapshot_msg().release, a.snapshot_msg().release);
+
+        // And back: A already has this very announce — Same, no-op.
+        assert!(!a.apply_release(b.snapshot_msg().release.as_ref()));
+        assert_eq!(a.snapshot_msg().release.as_ref(), Some(&ann));
+    }
+
+    #[test]
+    fn release_announce_survives_the_wire_as_signed_string() {
+        let key = release_key();
+        let mut msg = test_state().snapshot_msg();
+        msg.release = Some(release_announce(&key, "0.3.0"));
+        let wire = serde_json::to_string(&msg).unwrap();
+        let back: GossipMessage = serde_json::from_str(&wire).unwrap();
+        // The payload is a JSON *string*: escaping on the wire must not
+        // alter its bytes, so the signature still verifies after the trip.
+        assert_eq!(back.release, msg.release);
+        let j = serde_json::to_value(&msg).unwrap();
+        assert!(j["release"]["payload"].is_string());
+        assert!(j["release"]["sig"].is_string());
+        let ann = back.release.as_ref().expect("release came back");
+        assert!(crate::release::verify_manifest(&ann.payload, &ann.sig, Some(&key.verifying_key())).is_ok());
+    }
+
+    #[tokio::test]
+    async fn release_converges_over_live_push_pull_exchange() {
+        // ONE round: A pushes (B's gossip handler = push merge), B replies
+        // with its snapshot (A merges the reply = pull merge).
+        let cfg_a = NetworkConfig::bootstrap("test-secret".into(), "node-1".into());
+        let mut cfg_b = NetworkConfig::bootstrap("test-secret".into(), "node-2".into());
+        cfg_b.self_id = 2;
+        cfg_b.nodes[0].id = 2;
+        cfg_b.recompute_hash();
+
+        let key = release_key();
+        let ann = release_announce(&key, "0.3.0");
+        let state_a = Arc::new(NodeState::new(cfg_a));
+        let state_b = Arc::new(NodeState::new(cfg_b));
+        state_a.set_release_pubkey(Some(key.verifying_key()));
+        state_b.set_release_pubkey(Some(key.verifying_key()));
+        assert!(state_a.apply_release(Some(&ann)));
+        assert!(state_b.snapshot_msg().release.is_none());
+
+        let lb = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_b = lb.local_addr().unwrap().port();
+        let sb = state_b.clone();
+        tokio::spawn(async move { axum::serve(lb, router(sb)).await.unwrap() });
+
+        {
+            let mut g = state_a.cfg.write().unwrap();
+            g.nodes.push(NodeEntry {
+                id: 2,
+                name: "node-2".into(),
+                public_key: None,
+                address: Some(format!("127.0.0.1:{port_b}")),
+                ssh: None,
+            });
+            g.recompute_hash();
+        }
+
+        let res = gossip_round(&state_a, &NodeClient::new("test-secret".into(), 1)).await;
+        assert!(res[0].1.is_some(), "gossip must succeed");
+        // B took A's release through the push handler; A's merge of B's reply
+        // (now carrying the same announce) is a Same no-op.
+        assert_eq!(
+            state_b.snapshot_msg().release.as_ref(),
+            Some(&ann),
+            "B must hold A's release after one round"
+        );
+        assert_eq!(state_a.snapshot_msg().release.as_ref(), Some(&ann));
     }
 
     // ---------- M4.4-b: channel API (parent gate + bump) ----------
