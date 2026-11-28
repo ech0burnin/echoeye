@@ -356,6 +356,14 @@ pub async fn run(dir: &str) -> Result<()> {
         }
     }
 
+    // Binary releases (stage 7b-1): the update loop — a `Tick` every 15 s,
+    // the facts and the wave gate, the download up to `staged`. Spawned
+    // AFTER the start half on purpose: its first tick must read the state
+    // `start_update` has just written. The neighbours' `relstat` come as an
+    // empty list until stage 8 swaps in the gossip table.
+    let peers: crate::release::PeerSource = Arc::new(Vec::new);
+    crate::release::spawn_update_loop(state.clone(), crate::release::UpdateLoopOptions::new(peers));
+
     transport::serve(state, &cfg.net.listen_host, cfg.net.listen_port).await
 }
 

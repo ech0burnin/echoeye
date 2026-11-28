@@ -1377,7 +1377,7 @@ impl NodeClient {
     /// `gossip_round`: direct HTTP on `address`, otherwise through the ssh
     /// tunnel (`tunnel_endpoint`). `BadSource` and `Transport` move on to
     /// the next source with a warn; `Local` (our own disk) returns at once.
-    /// Every failure is collected into the final `Transport` error.
+    /// Several sources: failures are collected into one `Transport` error; a single source: as is.
     pub async fn fetch_release(
         &self,
         state: &NodeState,
@@ -1391,6 +1391,8 @@ impl NodeClient {
         let listen_port = state.cfg.read().unwrap().net.listen_port;
         let mut errors: Vec<String> = Vec::new();
         let mut tried = 0usize;
+        // Exactly one source (the update loop): its error is returned as is.
+        let single = sources.len() == 1;
         let sources = sources.into_iter().take(RELEASE_MAX_SOURCES_PER_ROUND);
         for src in sources {
             tried += 1;
@@ -1432,6 +1434,12 @@ impl NodeClient {
                         if let Some(tm) = guard.as_mut() {
                             tm.note_dead(peer);
                         }
+                    }
+                    // The update loop passes exactly one source and reads
+                    // the error class (`BadSource` = bad source): return
+                    // that error as is instead of the aggregate below.
+                    if single {
+                        return Err(e);
                     }
                 }
             }

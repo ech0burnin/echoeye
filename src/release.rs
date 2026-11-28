@@ -2507,6 +2507,619 @@ pub fn gate_window_secs(cfg: &UpdateConfig) -> u64 {
     cfg.health_secs.max(HEALTH_ALIVE_SECS)
 }
 
+// ---------------------------------------------------------------------------
+// Stage 7b-1: the update loop — `Tick`, the facts of a tick, the wave gate
+// and the download up to `staged` (DECISIONS §3, §4, §7). One tick (15 s):
+// re-read `update-state.json` (the daemon is its only writer, and the start
+// or the gate may have rewritten it between ticks), collect the facts, feed
+// `Tick` to the pure machine; on `downloading` try the sources ONE per call,
+// verify the file in place and feed `DownloadFinished` / `DownloadFailed`.
+// Every change is saved at once (tmp + rename). `staged` → `pending`, the
+// effects and the restart are stage 7b-2; the routes, the CLI and the gossip
+// `relstat` table behind `PeerSource` are stages 8–10.
+// ---------------------------------------------------------------------------
+
+/// Seconds between two ticks of the update loop (DECISIONS §4: «на каждом
+/// тике update-лупа (15 с)»).
+pub const UPDATE_TICK_SECS: u64 = 15;
+
+/// Upper bound of the per-node download jitter (DECISIONS §4: 0–60 s before
+/// the FIRST download attempt of a target, so one wave does not hit one
+/// source at once).
+pub const UPDATE_JITTER_MAX_SECS: u64 = 60;
+
+/// How long a source that gave a non-matching `sha256`/`size` is not asked
+/// again (DECISIONS §7: «пометить "bad" на 10 мин»).
+pub const RELEASE_BAD_SOURCE_SECS: u64 = 600;
+
+/// The neighbours' `relstat` as the loop sees them — a closure, so the loop
+/// task owns the view without generics (like [`GossipProbe`]). Production
+/// passes an empty list until stage 8 swaps in the gossip table.
+pub type PeerSource = std::sync::Arc<dyn Fn() -> Vec<PeerRelstat> + Send + Sync>;
+
+/// Parameters of the update loop. No `Debug`: a `dyn Fn` peer source has
+/// none (same as [`GateOptions`]).
+#[derive(Clone)]
+pub struct UpdateLoopOptions {
+    /// Seconds between ticks: [`UPDATE_TICK_SECS`] in production, 1 in the
+    /// `spawn` test.
+    pub tick_secs: u64,
+    /// Upper bound of the download jitter: [`UPDATE_JITTER_MAX_SECS`] in
+    /// production, 0 in tests (no real pauses).
+    pub jitter_max_secs: u64,
+    /// Where the neighbours' `relstat` come from.
+    pub peers: PeerSource,
+}
+
+impl UpdateLoopOptions {
+    /// Production values: [`UPDATE_TICK_SECS`], [`UPDATE_JITTER_MAX_SECS`]
+    /// and `peers`.
+    pub fn new(peers: PeerSource) -> Self {
+        UpdateLoopOptions {
+            tick_secs: UPDATE_TICK_SECS,
+            jitter_max_secs: UPDATE_JITTER_MAX_SECS,
+            peers,
+        }
+    }
+}
+
+/// The signed announce reduced to the machine's [`CandidateFacts`] — `None`
+/// when there is nothing to work on: no announce, a signature that does not
+/// verify, a payload that is not a manifest, a malformed version or
+/// `min_runner`, or a version that is not newer than `running`. None of
+/// these is an alarm — an absent or old announce is a mesh's normal state,
+/// and the error is dropped on purpose. With a key the manifest is read
+/// through the signature only; WITHOUT one the facts still carry
+/// `has_key = false`, so the machine says «нет ключа» instead of leaving
+/// the node in a silent `idle` (nothing is ever downloaded that way: the
+/// machine blocks before the wave gate).
+fn release_candidate(
+    cfg: &UpdateConfig,
+    ann: Option<&ReleaseAnnounce>,
+    pubkey: Option<&VerifyingKey>,
+    running: &semver::Version,
+) -> Option<CandidateFacts> {
+    let ann = ann?;
+    let manifest = match pubkey {
+        Some(key) => verify_manifest(&ann.payload, &ann.sig, Some(key)).ok()?,
+        None => {
+            let m: ReleaseManifest = serde_json::from_str(&ann.payload).ok()?;
+            if m.format != MANIFEST_FORMAT {
+                return None;
+            }
+            m
+        }
+    };
+    let version = semver::Version::parse(&manifest.version).ok()?;
+    if version <= *running {
+        return None;
+    }
+    let (min_runner, artifact_for_platform) = match manifest.platform_artifact() {
+        Ok(a) => (semver::Version::parse(&a.min_runner).ok()?, true),
+        Err(_) => (semver::Version::new(0, 0, 0), false),
+    };
+    Some(CandidateFacts {
+        version,
+        min_runner,
+        pin: cfg.pin.clone(),
+        has_key: pubkey.is_some(),
+        artifact_for_platform,
+    })
+}
+
+/// The facts of one tick — everything [`update_step`] reads besides the
+/// state itself. `running` is this binary's version, `attempt` the
+/// launcher's counter (best-effort, like the start facts),
+/// `rollback_available` is `previous_version(dir)?.is_some()`; the
+/// candidate comes from the signed announce ([`release_candidate`]). The
+/// wave gate runs ONLY when there is a target version — the candidate's,
+/// else `st.target` — and observes `soak` on every call (the loop keeps the
+/// tracker in memory and re-creates it when the target changes); without a
+/// target the gate is `ready` with an empty reason. `unit_name_set` is a
+/// parameter so the facts never depend on the process environment.
+#[allow(clippy::too_many_arguments)]
+pub fn release_step_facts(
+    dir: &Path,
+    cfg: &UpdateConfig,
+    st: &UpdateState,
+    ann: Option<&ReleaseAnnounce>,
+    pubkey: Option<&VerifyingKey>,
+    peers: &[PeerRelstat],
+    now_secs: u64,
+    unit_name_set: bool,
+    soak: &mut SoakTracker,
+) -> Result<StepFacts> {
+    let running = running_version()?;
+    let candidate = release_candidate(cfg, ann, pubkey, &running);
+    tick_facts(dir, cfg, st, running, candidate, peers, now_secs, unit_name_set, soak)
+}
+
+/// [`release_step_facts`] with the candidate already built — the loop
+/// computes it first to key its soak timer by the target.
+#[allow(clippy::too_many_arguments)]
+fn tick_facts(
+    dir: &Path,
+    cfg: &UpdateConfig,
+    st: &UpdateState,
+    running: semver::Version,
+    candidate: Option<CandidateFacts>,
+    peers: &[PeerRelstat],
+    now_secs: u64,
+    unit_name_set: bool,
+    soak: &mut SoakTracker,
+) -> Result<StepFacts> {
+    let target = candidate
+        .as_ref()
+        .map(|c| c.version.clone())
+        .or_else(|| st.target.clone());
+    let (wave_ready, wave_reason) = match target.as_ref() {
+        Some(target) => {
+            let verdict = wave_gate(
+                &WaveGateInput {
+                    target,
+                    my_wave: cfg.wave,
+                    my_blocked: &st.blocked,
+                    peers,
+                    now_secs,
+                    target_seen_at: st.target_seen_at,
+                    soak_secs: cfg.soak_secs,
+                    fallback_secs: cfg.fallback_secs,
+                },
+                soak,
+            );
+            (verdict.ready, verdict.reason)
+        }
+        None => (true, String::new()),
+    };
+    Ok(StepFacts {
+        running,
+        mode: cfg.mode,
+        now_secs,
+        attempt: read_attempt(dir).ok(),
+        candidate,
+        wave_ready,
+        wave_reason,
+        unit_name_set,
+        rollback_available: previous_version(dir)?.is_some(),
+    })
+}
+
+/// Candidate sources of `target`: every OTHER node of `cfg.nodes` that can
+/// be dialled at all (an address or an ssh dial — a node with neither is
+/// no source, exactly as in `gossip_round`), minus the ones marked bad
+/// until `now_secs`, ordered by `order_release_sources`. `seen_at_ms` is
+/// the gossip evidence table, `is_parent` — `state.parent`. DECISIONS §7
+/// narrows the list to the peers whose `relstat.have` lists the version;
+/// `PeerRelstat` carries no `have` yet, so `_target`/`_peers` stay in the
+/// signature for stage 8 to fill that rule in.
+pub fn release_sources(
+    state: &crate::transport::NodeState,
+    _target: &semver::Version,
+    _peers: &[PeerRelstat],
+    bad: &std::collections::HashMap<u32, u64>,
+    now_secs: u64,
+) -> Vec<crate::transport::ReleaseSource> {
+    let (parent, nodes, seen) = {
+        let cfg = state.cfg.read().unwrap();
+        let parent = *state.parent.read().unwrap();
+        let seen = state.evidence.read().unwrap().clone();
+        let nodes: Vec<(u32, Option<String>, Option<crate::config::SshDial>)> = cfg
+            .nodes
+            .iter()
+            .filter(|n| n.id != cfg.self_id)
+            .filter(|n| n.address.is_some() || n.ssh.is_some())
+            .map(|n| (n.id, n.address.clone(), n.ssh.clone()))
+            .collect();
+        (parent, nodes, seen)
+    };
+    let sources: Vec<crate::transport::ReleaseSource> = nodes
+        .into_iter()
+        .filter(|(id, _, _)| !bad.get(id).is_some_and(|until| *until > now_secs))
+        .map(|(id, address, ssh)| crate::transport::ReleaseSource {
+            id,
+            address,
+            ssh,
+            seen_at_ms: seen.get(&id).copied(),
+            is_parent: parent == Some(id),
+        })
+        .collect();
+    crate::transport::order_release_sources(sources)
+}
+
+/// What one tick did: the state before and after it, the target and the
+/// state's `reason` after it (for logs, tests and `status`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TickOutcome {
+    /// The state the tick started from.
+    pub before: ReleaseState,
+    /// The state the tick ended in.
+    pub after: ReleaseState,
+    /// The version being worked on, if any.
+    pub target: Option<semver::Version>,
+    /// The state's `reason` after the tick.
+    pub reason: String,
+}
+
+/// The update loop's memory between ticks: the wave gate's soak timer (one
+/// per target), the bad-source list, the attempt counters of the running
+/// download series and the jitter already served. None of this is
+/// persisted — `update-state.json` is the state, this is the working set.
+pub struct UpdateLoop {
+    state: std::sync::Arc<crate::transport::NodeState>,
+    opts: UpdateLoopOptions,
+    client: crate::transport::NodeClient,
+    self_id: u32,
+    soak: SoakTracker,
+    /// The target `soak` counts for; a change re-creates the tracker.
+    soak_target: Option<semver::Version>,
+    /// Source id → unix secs until which it is not asked.
+    bad_sources: std::collections::HashMap<u32, u64>,
+    /// Attempts used in the current download series (reset on every entry
+    /// into `downloading`).
+    attempts_used: usize,
+    /// Sources of the series that gave a non-matching `sha256`/`size`.
+    bad_count: usize,
+    /// The target whose jitter has been served (once per target).
+    jitter_target: Option<semver::Version>,
+    /// Unix secs from which the first download attempt is allowed.
+    jitter_until: u64,
+}
+
+/// The download jitter of THIS node for `target`: deterministic in
+/// (node id, target), 0..=`max` — nodes of one wave do not hit one source
+/// at once (DECISIONS §4). `max = 0` → 0 (tests).
+fn jitter_secs(self_id: u32, target: &semver::Version, max: u64) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if max == 0 {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    self_id.hash(&mut h);
+    target.major.hash(&mut h);
+    target.minor.hash(&mut h);
+    target.patch.hash(&mut h);
+    h.finish() % (max + 1)
+}
+
+impl UpdateLoop {
+    /// The loop over `state` with `opts`; the download client is built here
+    /// from the config's network secret and this node's id, as the gossip
+    /// loop builds its own.
+    pub fn new(state: std::sync::Arc<crate::transport::NodeState>, opts: UpdateLoopOptions) -> Self {
+        let (secret, self_id) = {
+            let cfg = state.cfg.read().unwrap();
+            let secret: std::sync::Arc<str> = cfg.auth.network_secret.as_str().into();
+            (secret, cfg.self_id)
+        };
+        UpdateLoop {
+            client: crate::transport::NodeClient::new(secret, self_id),
+            state,
+            opts,
+            self_id,
+            soak: SoakTracker::default(),
+            soak_target: None,
+            bad_sources: std::collections::HashMap::new(),
+            attempts_used: 0,
+            bad_count: 0,
+            jitter_target: None,
+            jitter_until: 0,
+        }
+    }
+
+    /// The node directory — the parent of `network.toml` (`persist_path`),
+    /// as everywhere in the daemon; `None` for a state without a persist
+    /// dir (tests, embeddings): there is nothing to loop over.
+    fn dir(&self) -> Option<PathBuf> {
+        self.state
+            .persist_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(|d| d.to_path_buf())
+    }
+
+    /// The tick's inputs, copied out under short locks: the announce, the
+    /// key, the neighbours' `relstat`. No guard lives past its statement.
+    fn inputs(&self) -> (Option<ReleaseAnnounce>, Option<VerifyingKey>, Vec<PeerRelstat>) {
+        let ann = self.state.release.read().unwrap().clone();
+        let pubkey = *self.state.release_pubkey.read().unwrap();
+        let peers = (self.opts.peers.as_ref())();
+        (ann, pubkey, peers)
+    }
+
+    /// Save `next` when it differs from `prev` — the daemon writes the
+    /// state file after every step that changed it — and log a transition.
+    /// Nothing is written when nothing changed.
+    fn commit(dir: &Path, prev: &UpdateState, next: &UpdateState) -> Result<()> {
+        if next == prev {
+            return Ok(());
+        }
+        save_update_state(dir, next)
+            .with_context(|| format!("save {}", update_state_path(dir).display()))?;
+        if next.state != prev.state {
+            tracing::info!(
+                from = prev.state.as_str(),
+                to = next.state.as_str(),
+                target = ?next.target,
+                reason = %next.reason,
+                "update: state changed"
+            );
+        }
+        Ok(())
+    }
+
+    /// A source gave a non-matching file: not asked again for
+    /// [`RELEASE_BAD_SOURCE_SECS`].
+    fn mark_bad(&mut self, source: u32, now_secs: u64) {
+        self.bad_sources
+            .insert(source, now_secs.saturating_add(RELEASE_BAD_SOURCE_SECS));
+    }
+
+    /// The sources marked bad right now, ids ascending — for `status`
+    /// (stage 9) and the tests.
+    pub fn bad_source_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.bad_sources.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The outcome of a tick that ended in `next`.
+    fn outcome(before: ReleaseState, next: &UpdateState) -> TickOutcome {
+        TickOutcome {
+            before,
+            after: next.state,
+            target: next.target.clone(),
+            reason: next.reason.clone(),
+        }
+    }
+
+    /// The outcome of a skipped tick: nothing was read, nothing changed.
+    fn skipped(before: ReleaseState, reason: &str) -> TickOutcome {
+        TickOutcome {
+            before,
+            after: before,
+            target: None,
+            reason: reason.to_string(),
+        }
+    }
+
+    /// One tick, in order: the settings and the restart ability, the state
+    /// file (re-read on every tick), the facts, `Tick` — then, only on
+    /// `downloading`, the jitter check and the download round. A state
+    /// without a persist dir skips; an unreadable state file is an error
+    /// log and a skip, never a write over it.
+    pub async fn tick(&mut self) -> Result<TickOutcome> {
+        let Some(dir) = self.dir() else {
+            return Ok(Self::skipped(ReleaseState::Idle, "нет persist-каталога: тик пропущен"));
+        };
+        let cfg = self.state.update_config();
+        let unit_name_set = RestartEnv::from_env().is_auto();
+        let st = match load_update_state(&dir) {
+            Ok(st) => st,
+            Err(e) => {
+                tracing::error!(
+                    error = %format!("{e:#}"),
+                    file = %update_state_path(&dir).display(),
+                    "update tick: update-state.json unreadable, tick skipped"
+                );
+                return Ok(Self::skipped(ReleaseState::Idle, ""));
+            }
+        };
+        let before = st.state;
+        // (м) `staged` belongs to stage 7b-2 (`staged` → `pending`, the
+        // effects, the restart): until then a tick over a staged node does
+        // NOTHING — no machine step (it could ask for `pending`), no
+        // second download, no write.
+        if st.state == ReleaseState::Staged {
+            return Ok(Self::outcome(before, &st));
+        }
+        let (ann, pubkey, peers) = self.inputs();
+        let now = unix_now();
+        let running = running_version()?;
+        let candidate = release_candidate(&cfg, ann.as_ref(), pubkey.as_ref(), &running);
+        // One soak timer per target: a new target starts the count over —
+        // BEFORE the gate observes this tick.
+        let target_key = candidate
+            .as_ref()
+            .map(|c| c.version.clone())
+            .or_else(|| st.target.clone());
+        if self.soak_target != target_key {
+            self.soak = SoakTracker::default();
+            self.soak_target = target_key;
+        }
+        let facts = tick_facts(
+            &dir,
+            &cfg,
+            &st,
+            running,
+            candidate,
+            &peers,
+            now,
+            unit_name_set,
+            &mut self.soak,
+        )?;
+        let next = update_step(&st, UpdateEvent::Tick, &facts)?;
+        Self::commit(&dir, &st, &next)?;
+        if next.state != ReleaseState::Downloading {
+            return Ok(Self::outcome(before, &next));
+        }
+        // A (re)entry into `downloading` opens a new series of attempts.
+        if before != ReleaseState::Downloading {
+            self.attempts_used = 0;
+            self.bad_count = 0;
+        }
+        let target = next
+            .target
+            .clone()
+            .ok_or_else(|| anyhow!("update tick: downloading without a target"))?;
+        let Some(ann) = ann.as_ref() else {
+            bail!("update tick: downloading without a release announce");
+        };
+        let manifest = verify_manifest(&ann.payload, &ann.sig, pubkey.as_ref())?;
+        let artifact = manifest.platform_artifact()?.clone();
+        // (к) Jitter before the FIRST attempt for this target: until it
+        // elapses the tick ends here, the state stays `downloading`.
+        if self.jitter_target.as_ref() != Some(&target) {
+            self.jitter_target = Some(target.clone());
+            self.jitter_until = now.saturating_add(jitter_secs(
+                self.self_id,
+                &target,
+                self.opts.jitter_max_secs,
+            ));
+        }
+        if now < self.jitter_until {
+            return Ok(TickOutcome {
+                before,
+                after: next.state,
+                target: Some(target),
+                reason: format!("джиттер: скачивание через {} с", self.jitter_until - now),
+            });
+        }
+        // (ж) The sources of this round: everyone else minus the bad ones.
+        self.bad_sources.retain(|_, until| *until > now);
+        let sources = release_sources(&self.state, &target, &peers, &self.bad_sources, now);
+        let next = self
+            .download_round(&next, &facts, ann, pubkey.as_ref(), &artifact, sources)
+            .await?;
+        Ok(Self::outcome(before, &next))
+    }
+
+    /// The download round of a tick that ended in `downloading`: the sources
+    /// ONE per call, at most [`crate::transport::RELEASE_MAX_SOURCES_PER_ROUND`]
+    /// per round, until the first success; every failure is fed to the
+    /// machine as `DownloadFailed` with the series counters (и) and the
+    /// machine decides — `downloading` goes on with the next source,
+    /// anything else ends the round, as does a `Local` failure (our own
+    /// disk). Returns the state after the round, saved whenever it changed.
+    async fn download_round(
+        &mut self,
+        current: &UpdateState,
+        facts: &StepFacts,
+        ann: &ReleaseAnnounce,
+        pubkey: Option<&VerifyingKey>,
+        artifact: &PlatformArtifact,
+        sources: Vec<crate::transport::ReleaseSource>,
+    ) -> Result<UpdateState> {
+        use crate::transport::FetchFail;
+
+        let dir = self
+            .dir()
+            .ok_or_else(|| anyhow!("update tick: downloading without a node dir"))?;
+        let target = current
+            .target
+            .clone()
+            .ok_or_else(|| anyhow!("update tick: downloading without a target"))?;
+        let version = target.to_string();
+        let now = facts.now_secs;
+        let mut next = current.clone();
+        let mut sources_left = sources.len();
+        if sources.is_empty() {
+            // Nobody to ask is not an attempt: the machine says «нет источника».
+            let reason = format!("никто не имеет {target}");
+            tracing::warn!(target = %target, reason = %reason, "release download failed");
+            next = update_step(
+                &next,
+                UpdateEvent::DownloadFailed {
+                    reason,
+                    sources_left: 0,
+                    attempts_used: self.attempts_used,
+                    bad_sources: self.bad_count,
+                },
+                facts,
+            )?;
+            Self::commit(&dir, current, &next)?;
+            return Ok(next);
+        }
+        for src in sources
+            .into_iter()
+            .take(crate::transport::RELEASE_MAX_SOURCES_PER_ROUND)
+        {
+            sources_left = sources_left.saturating_sub(1);
+            let source = src.id;
+            let fetched = self
+                .client
+                .fetch_release(&self.state, vec![src], &version, artifact, &dir)
+                .await;
+            // (reason, source is bad, round stops here)
+            let (reason, bad, stop) = match fetched {
+                Ok(path) => match precheck_install(&dir, &facts.running, ann, pubkey) {
+                    Ok(_staged) => {
+                        tracing::info!(
+                            version = %target,
+                            path = %path.display(),
+                            source,
+                            "release downloaded and verified"
+                        );
+                        next = update_step(&next, UpdateEvent::DownloadFinished, facts)?;
+                        Self::commit(&dir, current, &next)?;
+                        return Ok(next);
+                    }
+                    Err(e) => {
+                        // (л) Not what the manifest promised: never leave it in place.
+                        if let Err(rm) = std::fs::remove_file(&path) {
+                            tracing::error!(
+                                error = %rm,
+                                path = %path.display(),
+                                "release precheck failed and the file could not be removed"
+                            );
+                        }
+                        (format!("precheck: {e:#}"), true, false)
+                    }
+                },
+                Err(FetchFail::BadSource(e)) => (format!("источник отдал не то: {e}"), true, false),
+                Err(FetchFail::Transport(e)) => (format!("transport: {e}"), false, false),
+                Err(FetchFail::Local(e)) => (format!("local: {e}"), false, true),
+            };
+            self.attempts_used += 1;
+            if bad {
+                self.bad_count += 1;
+                self.mark_bad(source, now);
+            }
+            tracing::warn!(
+                source,
+                bad,
+                reason = %reason,
+                sources_left,
+                "release download failed"
+            );
+            next = update_step(
+                &next,
+                UpdateEvent::DownloadFailed {
+                    reason,
+                    sources_left,
+                    attempts_used: self.attempts_used,
+                    bad_sources: self.bad_count,
+                },
+                facts,
+            )?;
+            Self::commit(&dir, current, &next)?;
+            if stop || next.state != ReleaseState::Downloading {
+                break;
+            }
+        }
+        Ok(next)
+    }
+}
+
+/// The update loop as a daemon task: the first tick comes after ONE period
+/// (not at once — the start has just written the state, the loop reads it
+/// fresh), then every `tick_secs`. A failed tick is an error log, never the
+/// end of the task; between ticks the task holds nothing.
+pub fn spawn_update_loop(
+    state: std::sync::Arc<crate::transport::NodeState>,
+    opts: UpdateLoopOptions,
+) -> tokio::task::JoinHandle<()> {
+    let period = std::time::Duration::from_secs(opts.tick_secs.max(1));
+    tokio::spawn(async move {
+        let mut update = UpdateLoop::new(state, opts);
+        loop {
+            tokio::time::sleep(period).await;
+            if let Err(e) = update.tick().await {
+                tracing::error!(error = %format!("{e:#}"), "update loop: tick failed");
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6286,5 +6899,755 @@ key = "value"
         assert_eq!(window(120), 120);
         assert_eq!(window(300), 300);
         assert_eq!(gate_window_secs(&UpdateConfig::default()), 120);
+    }
+}
+
+// ---------- stage 7b-1: the update loop ----------
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+    use crate::config::{NetworkConfig, NodeEntry};
+    use crate::transport::NodeState;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// The stand's network secret: the updating node builds its client from
+    /// its config, the sources check the same token.
+    const SECRET: &str = "test-secret";
+    /// The release the stand publishes; `running` is the crate's 0.2.0.
+    const TARGET: &str = "0.3.0";
+
+    fn v(s: &str) -> semver::Version {
+        semver::Version::parse(s).unwrap()
+    }
+
+    /// Fresh `<tmp>/em-loop-<name>-<pid>`; the test removes it at the end.
+    fn tmpdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("em-loop-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A good release file: 70_000 bytes, crosses the 64 KiB stream buffer.
+    fn good_body() -> Vec<u8> {
+        (0..70_000u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// The same length, other bytes: a source serving these fails the
+    /// sha256 check (never the size one).
+    fn bad_body() -> Vec<u8> {
+        (0..70_000u32).map(|i| ((i * 7 + 3) % 251) as u8).collect()
+    }
+
+    fn test_key() -> SigningKey {
+        SigningKey::generate(&mut rand::rngs::OsRng)
+    }
+
+    /// A signed `0.3.0` manifest whose platform artifact describes `body`
+    /// exactly; `min_runner` 0.2.0 = the running version.
+    fn signed_for(body: &[u8], key: &SigningKey) -> ReleaseAnnounce {
+        let manifest = ReleaseManifest {
+            format: MANIFEST_FORMAT,
+            version: TARGET.into(),
+            released_at: "2026-11-28T20:00:00Z".into(),
+            key_id: key_id(&key.verifying_key()),
+            artifacts: vec![PlatformArtifact {
+                target: current_target(),
+                file: RELEASE_BIN_DEFAULT.into(),
+                size: body.len() as u64,
+                sha256: hex::encode(Sha256::digest(body)),
+                min_runner: "0.2.0".into(),
+            }],
+        };
+        sign_manifest(&manifest, key).unwrap()
+    }
+
+    /// `auto`, wave 0: the gate is ready at once, nothing waits.
+    fn auto_config() -> UpdateConfig {
+        UpdateConfig {
+            mode: UpdateMode::Auto,
+            wave: 0,
+            ..UpdateConfig::default()
+        }
+    }
+
+    fn no_peers() -> PeerSource {
+        Arc::new(|| Vec::new())
+    }
+
+    /// A state `waiting` on `TARGET`, first seen at `seen`.
+    fn waiting_state(seen: u64) -> UpdateState {
+        let mut st = UpdateState::new(seen);
+        st.state = ReleaseState::Waiting;
+        st.target = Some(v(TARGET));
+        st.target_seen_at = Some(seen);
+        st
+    }
+
+    /// 1. `manual` with a valid candidate: the facts carry the mode as is,
+    /// the machine blocks (nothing is downloaded), no file is touched.
+    #[test]
+    fn loop_facts_manual_leaves_idle_with_no_download() {
+        let dir = tmpdir("manual");
+        let key = test_key();
+        let ann = signed_for(&good_body(), &key);
+        let cfg = UpdateConfig {
+            mode: UpdateMode::Manual,
+            wave: 0,
+            ..UpdateConfig::default()
+        };
+        let st = UpdateState::new(1000);
+        let pubkey = key.verifying_key();
+        let mut soak = SoakTracker::default();
+
+        let facts = release_step_facts(
+            &dir,
+            &cfg,
+            &st,
+            Some(&ann),
+            Some(&pubkey),
+            &[],
+            1000,
+            true,
+            &mut soak,
+        )
+        .unwrap();
+        assert!(facts.candidate.is_some(), "a valid candidate is seen");
+        assert_eq!(facts.mode, UpdateMode::Manual, "the mode is passed as is");
+        assert!(facts.wave_ready, "wave 0 needs nobody");
+        let next = update_step(&st, UpdateEvent::Tick, &facts).unwrap();
+        // The pure machine of 6a (not to be changed) answers `manual` with
+        // `blocked: manual: …` — `idle` would mean «no candidate». Nothing
+        // is downloaded either way.
+        assert_eq!(next.state, ReleaseState::Blocked, "{}", next.reason);
+        assert!(next.reason.starts_with("manual"), "{}", next.reason);
+        assert_eq!(next.target.as_ref(), Some(&v(TARGET)));
+        assert!(!dir.join(RELEASES_DIRNAME).exists(), "nothing downloaded");
+        assert!(
+            !update_state_path(&dir).exists(),
+            "building the facts writes nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2. A neighbour that rolled back on the target: rule Б — `waiting`
+    /// with its name in the reason, no download.
+    #[test]
+    fn loop_facts_blocked_by_peer_rolled_back_waits() {
+        let dir = tmpdir("peer-rollback");
+        let key = test_key();
+        let ann = signed_for(&good_body(), &key);
+        let cfg = UpdateConfig {
+            mode: UpdateMode::Auto,
+            wave: 1,
+            ..UpdateConfig::default()
+        };
+        let st = waiting_state(1000);
+        let peer = PeerRelstat {
+            node: "7".into(),
+            wave: 0,
+            running: v(TARGET),
+            attempt: Some(NodeAttempt {
+                version: v(TARGET),
+                outcome: AttemptOutcome::RolledBack,
+            }),
+        };
+        let pubkey = key.verifying_key();
+        let mut soak = SoakTracker::default();
+
+        let facts = release_step_facts(
+            &dir,
+            &cfg,
+            &st,
+            Some(&ann),
+            Some(&pubkey),
+            &[peer],
+            1000,
+            true,
+            &mut soak,
+        )
+        .unwrap();
+        assert!(!facts.wave_ready);
+        assert!(
+            facts.wave_reason.starts_with("заблокировано: rolled-back на ноде 7"),
+            "{}",
+            facts.wave_reason
+        );
+        let next = update_step(&st, UpdateEvent::Tick, &facts).unwrap();
+        assert_eq!(next.state, ReleaseState::Waiting);
+        assert!(
+            next.reason.starts_with("заблокировано: rolled-back на ноде 7"),
+            "{}",
+            next.reason
+        );
+        assert!(
+            !dir.join(RELEASES_DIRNAME).exists(),
+            "no download while blocked"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 3. A younger wave healthy on the target, soak 300: at `t` the facts
+    /// say «жду волну», at `t + 301` the gate is ready (the same tracker).
+    #[test]
+    fn loop_facts_waits_for_soak_then_goes() {
+        let dir = tmpdir("soak");
+        let key = test_key();
+        let ann = signed_for(&good_body(), &key);
+        let cfg = UpdateConfig {
+            mode: UpdateMode::Auto,
+            wave: 1,
+            soak_secs: 300,
+            ..UpdateConfig::default()
+        };
+        let st = waiting_state(1000);
+        let healthy = PeerRelstat {
+            node: "1".into(),
+            wave: 0,
+            running: v(TARGET),
+            attempt: Some(NodeAttempt {
+                version: v(TARGET),
+                outcome: AttemptOutcome::Healthy,
+            }),
+        };
+        let pubkey = key.verifying_key();
+        let mut soak = SoakTracker::default();
+
+        let facts = release_step_facts(
+            &dir,
+            &cfg,
+            &st,
+            Some(&ann),
+            Some(&pubkey),
+            std::slice::from_ref(&healthy),
+            1000,
+            true,
+            &mut soak,
+        )
+        .unwrap();
+        assert!(!facts.wave_ready);
+        assert!(facts.wave_reason.starts_with("жду волну 0"), "{}", facts.wave_reason);
+        let next = update_step(&st, UpdateEvent::Tick, &facts).unwrap();
+        assert_eq!(next.state, ReleaseState::Waiting);
+        assert!(next.reason.starts_with("жду волну"), "{}", next.reason);
+
+        let facts = release_step_facts(
+            &dir,
+            &cfg,
+            &next,
+            Some(&ann),
+            Some(&pubkey),
+            std::slice::from_ref(&healthy),
+            1301,
+            true,
+            &mut soak,
+        )
+        .unwrap();
+        assert!(facts.wave_ready, "{}", facts.wave_reason);
+        assert!(facts.wave_reason.is_empty(), "{}", facts.wave_reason);
+        let next = update_step(&next, UpdateEvent::Tick, &facts).unwrap();
+        assert_eq!(next.state, ReleaseState::Downloading);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 4. No younger wave in sight, `target_seen_at = Some(t)`, fallback
+    /// 1200: at `t + 100` wait, at `t + 1201` go by the fallback.
+    #[test]
+    fn loop_facts_fallback_goes_without_lower_wave() {
+        let dir = tmpdir("fallback");
+        let key = test_key();
+        let ann = signed_for(&good_body(), &key);
+        // wave 9 (the default): no younger wave exists, only the fallback lets go
+        let cfg = UpdateConfig {
+            mode: UpdateMode::Auto,
+            fallback_secs: 1200,
+            ..UpdateConfig::default()
+        };
+        let st = waiting_state(1000);
+        // A peer of MY wave is visible — not a younger one.
+        let same_wave = PeerRelstat {
+            node: "3".into(),
+            wave: 9,
+            running: v("0.2.0"),
+            attempt: None,
+        };
+        let pubkey = key.verifying_key();
+        let mut soak = SoakTracker::default();
+
+        let facts = release_step_facts(
+            &dir,
+            &cfg,
+            &st,
+            Some(&ann),
+            Some(&pubkey),
+            std::slice::from_ref(&same_wave),
+            1100,
+            true,
+            &mut soak,
+        )
+        .unwrap();
+        assert!(!facts.wave_ready);
+        assert!(facts.wave_reason.starts_with("жду"), "{}", facts.wave_reason);
+        let next = update_step(&st, UpdateEvent::Tick, &facts).unwrap();
+        assert_eq!(next.state, ReleaseState::Waiting);
+        assert!(next.reason.starts_with("жду"), "{}", next.reason);
+
+        let facts = release_step_facts(
+            &dir,
+            &cfg,
+            &next,
+            Some(&ann),
+            Some(&pubkey),
+            std::slice::from_ref(&same_wave),
+            2201,
+            true,
+            &mut soak,
+        )
+        .unwrap();
+        assert!(facts.wave_ready, "{}", facts.wave_reason);
+        assert!(
+            facts.wave_reason.starts_with("fallback:"),
+            "{}",
+            facts.wave_reason
+        );
+        let next = update_step(&next, UpdateEvent::Tick, &facts).unwrap();
+        assert_eq!(next.state, ReleaseState::Downloading);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- the stand: source nodes behind a live router, the updating node ----------
+
+    /// A source node of the stand: a persist dir with
+    /// `releases/<TARGET>/echoeye` = `body` behind a live `transport::router`;
+    /// `hits` counts its `/api/release/bin` requests.
+    struct Source {
+        id: u32,
+        addr: String,
+        hits: Arc<AtomicUsize>,
+        dir: PathBuf,
+        /// Kept alive for the test's sake: the server task holds a clone.
+        _state: Arc<NodeState>,
+    }
+
+    /// Counts the release requests a source saw — «запросов к источнику не было».
+    async fn count_bin_requests(
+        axum::extract::State(hits): axum::extract::State<Arc<AtomicUsize>>,
+        req: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        if req.uri().path() == "/api/release/bin" {
+            hits.fetch_add(1, Ordering::SeqCst);
+        }
+        next.run(req).await
+    }
+
+    /// A source node `id` serving `body` as `0.3.0` on `127.0.0.1:<port>`.
+    async fn source(tag: &str, id: u32, body: &[u8]) -> Source {
+        let dir = tmpdir(&format!("src-{tag}"));
+        let mut cfg = NetworkConfig::bootstrap(SECRET.into(), format!("src-{tag}"));
+        cfg.self_id = id;
+        cfg.nodes[0].id = id;
+        cfg.recompute_hash();
+        let state = Arc::new(NodeState::with_persist(cfg, dir.join("network.toml")));
+        let vdir = dir.join(RELEASES_DIRNAME).join(TARGET);
+        std::fs::create_dir_all(&vdir).unwrap();
+        std::fs::write(vdir.join(RELEASE_BIN_DEFAULT), body).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = crate::transport::router(state.clone())
+            .layer(axum::middleware::from_fn_with_state(hits.clone(), count_bin_requests));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Source {
+            id,
+            addr: format!("127.0.0.1:{port}"),
+            hits,
+            dir,
+            _state: state,
+        }
+    }
+
+    /// The updating node (id 1): a persist dir, the sources in its config
+    /// in the given order (neither is a parent or seen, so this is the
+    /// order of a round), the announce verified and stored, the key, the
+    /// settings; the loop's options carry no jitter.
+    async fn updater(
+        tag: &str,
+        ann: &ReleaseAnnounce,
+        key: &SigningKey,
+        cfg_update: UpdateConfig,
+        sources: &[(u32, String)],
+    ) -> (PathBuf, Arc<NodeState>, UpdateLoopOptions) {
+        let dir = tmpdir(&format!("upd-{tag}"));
+        let mut cfg = NetworkConfig::bootstrap(SECRET.into(), format!("upd-{tag}"));
+        for (id, addr) in sources {
+            cfg.nodes.push(NodeEntry {
+                id: *id,
+                name: format!("src-{id}"),
+                public_key: None,
+                address: Some(addr.clone()),
+                ssh: None,
+            });
+        }
+        cfg.recompute_hash();
+        let state = Arc::new(NodeState::with_persist(cfg, dir.join("network.toml")));
+        state.set_release_pubkey(Some(key.verifying_key()));
+        assert!(
+            state.apply_release(Some(ann)),
+            "the stand's announce verifies and is stored"
+        );
+        state.set_update_config(cfg_update);
+        let opts = UpdateLoopOptions {
+            tick_secs: 15,
+            jitter_max_secs: 0,
+            peers: no_peers(),
+        };
+        (dir, state, opts)
+    }
+
+    /// `(id, address)` of the sources, in order.
+    fn addrs(sources: &[&Source]) -> Vec<(u32, String)> {
+        sources.iter().map(|s| (s.id, s.addr.clone())).collect()
+    }
+
+    fn hits(src: &Source) -> usize {
+        src.hits.load(Ordering::SeqCst)
+    }
+
+    /// `<dir>/releases/0.3.0/echoeye` — the staged file.
+    fn staged_file(dir: &Path) -> PathBuf {
+        dir.join(RELEASES_DIRNAME).join(TARGET).join(RELEASE_BIN_DEFAULT)
+    }
+
+    /// A state file as an earlier daemon would have left it: `state` on `TARGET`.
+    fn saved_state(dir: &Path, state: ReleaseState) {
+        let mut st = UpdateState::new(1000);
+        st.state = state;
+        st.target = Some(v(TARGET));
+        st.target_seen_at = Some(1000);
+        save_update_state(dir, &st).unwrap();
+    }
+
+    fn cleanup(dirs: &[&Path]) {
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// 5. The whole chain: idle → (tick) waiting → (tick) downloading → the
+    /// file verified on disk → staged, and the file on disk says so.
+    #[tokio::test]
+    async fn loop_tick_downloads_verifies_and_stages() {
+        let key = test_key();
+        let body = good_body();
+        let ann = signed_for(&body, &key);
+        let src = source("stage", 2, &body).await;
+        let (dir, state, opts) = updater("stage", &ann, &key, auto_config(), &addrs(&[&src])).await;
+        let mut update = UpdateLoop::new(state, opts);
+        assert_eq!(
+            load_update_state(&dir).unwrap().state,
+            ReleaseState::Idle,
+            "no file yet = idle"
+        );
+
+        let out = update.tick().await.unwrap();
+        assert_eq!((out.before, out.after), (ReleaseState::Idle, ReleaseState::Waiting));
+        assert_eq!(out.target, Some(v(TARGET)));
+        let on_disk = load_update_state(&dir).unwrap();
+        assert_eq!(on_disk.state, ReleaseState::Waiting);
+        assert_eq!(on_disk.target, Some(v(TARGET)));
+        assert!(
+            !dir.join(RELEASES_DIRNAME).exists(),
+            "waiting downloads nothing"
+        );
+        assert_eq!(hits(&src), 0, "waiting spends no request");
+
+        let out = update.tick().await.unwrap();
+        assert_eq!(
+            (out.before, out.after),
+            (ReleaseState::Waiting, ReleaseState::Staged),
+            "{}",
+            out.reason
+        );
+        assert_eq!(out.target, Some(v(TARGET)));
+        let file = staged_file(&dir);
+        assert_eq!(std::fs::read(&file).unwrap(), body, "the bytes as served");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "mode {mode:o}");
+        assert!(
+            !file.with_file_name("echoeye.part").exists(),
+            "no .part left"
+        );
+        let text = std::fs::read_to_string(update_state_path(&dir)).unwrap();
+        assert!(text.contains("\"staged\""), "update-state.json says staged: {text}");
+        let on_disk = load_update_state(&dir).unwrap();
+        assert_eq!(on_disk.state, ReleaseState::Staged);
+        assert!(on_disk.pending.is_none(), "pending is stage 7b-2");
+        assert_eq!(hits(&src), 1, "one request");
+        assert!(
+            !dir.join(RELEASES_DIRNAME).join(RELEASE_CURRENT_LINK).exists(),
+            "current is not switched in 7b-1"
+        );
+        cleanup(&[&dir, &src.dir]);
+    }
+
+    /// 6. The first source serves other bytes (sha256 off), the second the
+    /// right ones: staged, and the first one is in the loop's bad list.
+    #[tokio::test]
+    async fn loop_tick_bad_sha_marks_source_and_tries_next() {
+        let key = test_key();
+        let body = good_body();
+        let ann = signed_for(&body, &key);
+        let bad = source("badsha-bad", 2, &bad_body()).await;
+        let good = source("badsha-good", 3, &body).await;
+        let (dir, state, opts) = updater("badsha", &ann, &key, auto_config(), &addrs(&[&bad, &good])).await;
+        let mut update = UpdateLoop::new(state, opts);
+        update.tick().await.unwrap();
+        let out = update.tick().await.unwrap();
+        assert_eq!(
+            (out.before, out.after),
+            (ReleaseState::Waiting, ReleaseState::Staged),
+            "{}",
+            out.reason
+        );
+        assert_eq!(hits(&bad), 1, "the bad source was asked once");
+        assert_eq!(hits(&good), 1, "then the good one");
+        assert_eq!(update.bad_source_ids(), vec![bad.id], "the bad source is marked");
+        assert_eq!(std::fs::read(staged_file(&dir)).unwrap(), body, "the good bytes won");
+        assert_eq!(load_update_state(&dir).unwrap().state, ReleaseState::Staged);
+        cleanup(&[&dir, &bad.dir, &good.dir]);
+    }
+
+    /// 7. No source but self: `downloading` goes back to `waiting` with
+    /// «нет источника: …», nothing is downloaded.
+    #[tokio::test]
+    async fn loop_tick_unreachable_sources_return_to_waiting() {
+        let key = test_key();
+        let ann = signed_for(&good_body(), &key);
+        let (dir, state, opts) = updater("nosrc", &ann, &key, auto_config(), &[]).await;
+        saved_state(&dir, ReleaseState::Downloading);
+        let mut update = UpdateLoop::new(state, opts);
+
+        let out = update.tick().await.unwrap();
+        assert_eq!(
+            (out.before, out.after),
+            (ReleaseState::Downloading, ReleaseState::Waiting)
+        );
+        assert!(out.reason.starts_with("нет источника:"), "{}", out.reason);
+        assert!(out.reason.contains(TARGET), "{}", out.reason);
+        let on_disk = load_update_state(&dir).unwrap();
+        assert_eq!(on_disk.state, ReleaseState::Waiting);
+        assert_eq!(on_disk.reason, out.reason, "the reason is on disk");
+        assert!(
+            !dir.join(RELEASES_DIRNAME).join(TARGET).exists(),
+            "nothing was downloaded"
+        );
+        // The next tick is the same picture again — nobody to ask is not an attempt.
+        let again = update.tick().await.unwrap();
+        assert_eq!(
+            (again.before, again.after),
+            (ReleaseState::Waiting, ReleaseState::Waiting)
+        );
+        assert!(again.reason.starts_with("нет источника:"), "{}", again.reason);
+        cleanup(&[&dir]);
+    }
+
+    /// 8. Two bad sources: `failed`, the target in `blocked`, `last_attempt`
+    /// = failed. The pure machine needs `attempts >= 3` AND `bad >= 2` for
+    /// `failed`, so a third source nobody listens on (a transport failure,
+    /// not a bad one) closes the series; with two sources alone the machine
+    /// says «нет источника».
+    #[tokio::test]
+    async fn loop_tick_two_bad_sources_fail_and_block_target() {
+        let key = test_key();
+        let ann = signed_for(&good_body(), &key);
+        let bad1 = source("fail-1", 2, &bad_body()).await;
+        let bad2 = source("fail-2", 3, &bad_body()).await;
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut sources = addrs(&[&bad1, &bad2]);
+        sources.push((4, format!("127.0.0.1:{dead_port}")));
+        let (dir, state, opts) = updater("fail", &ann, &key, auto_config(), &sources).await;
+        saved_state(&dir, ReleaseState::Downloading);
+        let mut update = UpdateLoop::new(state, opts);
+
+        let out = update.tick().await.unwrap();
+        assert_eq!(
+            (out.before, out.after),
+            (ReleaseState::Downloading, ReleaseState::Failed),
+            "{}",
+            out.reason
+        );
+        assert_eq!((hits(&bad1), hits(&bad2)), (1, 1));
+        assert_eq!(update.bad_source_ids(), vec![bad1.id, bad2.id]);
+        assert!(!staged_file(&dir).exists(), "no file from a bad source");
+        let text = std::fs::read_to_string(update_state_path(&dir)).unwrap();
+        assert!(text.contains("\"failed\""), "update-state.json says failed: {text}");
+        let on_disk = load_update_state(&dir).unwrap();
+        assert_eq!(on_disk.state, ReleaseState::Failed);
+        assert!(on_disk.blocked.contains(&v(TARGET)), "{:?}", on_disk.blocked);
+        let last = on_disk.last_attempt.as_ref().expect("last_attempt is written");
+        assert_eq!(last.version, v(TARGET));
+        assert_eq!(last.outcome, AttemptOutcome::Failed);
+        cleanup(&[&dir, &bad1.dir, &bad2.dir]);
+    }
+
+    /// 9. `pin 0.3.1`, candidate 0.3.0: blocked with a «pin…» reason, and
+    /// the source is never asked.
+    #[tokio::test]
+    async fn loop_tick_pin_mismatch_blocks_without_download() {
+        let key = test_key();
+        let body = good_body();
+        let ann = signed_for(&body, &key);
+        let src = source("pin", 2, &body).await;
+        let cfg_update = UpdateConfig {
+            pin: Some(v("0.3.1")),
+            ..auto_config()
+        };
+        let (dir, state, opts) = updater("pin", &ann, &key, cfg_update, &addrs(&[&src])).await;
+        let mut update = UpdateLoop::new(state, opts);
+
+        let out = update.tick().await.unwrap();
+        assert_eq!(
+            (out.before, out.after),
+            (ReleaseState::Idle, ReleaseState::Blocked)
+        );
+        assert!(out.reason.starts_with("pin"), "{}", out.reason);
+        let on_disk = load_update_state(&dir).unwrap();
+        assert_eq!(on_disk.state, ReleaseState::Blocked);
+        assert_eq!(on_disk.reason, out.reason);
+        assert_eq!(hits(&src), 0, "no request was made");
+        assert!(!dir.join(RELEASES_DIRNAME).exists(), "nothing downloaded");
+        cleanup(&[&dir, &src.dir]);
+    }
+
+    /// 10. `auto` without `EM_UNIT_NAME`: downloaded and verified —
+    /// `staged`, never `pending`; a tick over the staged node changes
+    /// nothing. `tick` reads the real environment; the test does not touch
+    /// it — 7b-1 never leaves `staged` either way.
+    #[tokio::test]
+    async fn loop_tick_auto_without_unit_name_stages_only() {
+        let key = test_key();
+        let body = good_body();
+        let ann = signed_for(&body, &key);
+        let src = source("nounit", 2, &body).await;
+        let (dir, state, opts) = updater("nounit", &ann, &key, auto_config(), &addrs(&[&src])).await;
+        let mut update = UpdateLoop::new(state, opts);
+        update.tick().await.unwrap();
+        let out = update.tick().await.unwrap();
+        assert_eq!(
+            (out.before, out.after),
+            (ReleaseState::Waiting, ReleaseState::Staged),
+            "{}",
+            out.reason
+        );
+        assert_eq!(std::fs::read(staged_file(&dir)).unwrap(), body);
+        let on_disk = load_update_state(&dir).unwrap();
+        assert_eq!(on_disk.state, ReleaseState::Staged);
+        assert_ne!(on_disk.state, ReleaseState::Pending);
+        assert!(on_disk.pending.is_none());
+
+        let again = update.tick().await.unwrap();
+        assert_eq!((again.before, again.after), (ReleaseState::Staged, ReleaseState::Staged));
+        assert_eq!(load_update_state(&dir).unwrap(), on_disk, "untouched");
+        assert!(
+            !dir.join(RELEASES_DIRNAME).join(RELEASE_CURRENT_LINK).exists(),
+            "current is not switched"
+        );
+        assert_eq!(hits(&src), 1, "no second download");
+        cleanup(&[&dir, &src.dir]);
+    }
+
+    /// 11. A state file that already says `staged`: the tick leaves it
+    /// byte-for-byte and makes no request.
+    #[tokio::test]
+    async fn loop_tick_leaves_existing_staged_untouched() {
+        let key = test_key();
+        let body = good_body();
+        let ann = signed_for(&body, &key);
+        let src = source("staged-idle", 2, &body).await;
+        let (dir, state, opts) = updater("staged-idle", &ann, &key, auto_config(), &addrs(&[&src])).await;
+        saved_state(&dir, ReleaseState::Staged);
+        let file = update_state_path(&dir);
+        let before = std::fs::read(&file).unwrap();
+        let mut update = UpdateLoop::new(state, opts);
+
+        let out = update.tick().await.unwrap();
+        assert_eq!((out.before, out.after), (ReleaseState::Staged, ReleaseState::Staged));
+        let after = std::fs::read(&file).unwrap();
+        assert_eq!(before, after, "update-state.json is byte-for-byte the same");
+        assert_eq!(hits(&src), 0, "no request was made");
+        assert!(!dir.join(RELEASES_DIRNAME).exists(), "no second download");
+        cleanup(&[&dir, &src.dir]);
+    }
+
+    /// 12. After ticks that changed the state: no `update-state.json.tmp`
+    /// in the dir, and the file reads back with `load_update_state`.
+    #[tokio::test]
+    async fn loop_state_file_is_written_atomically() {
+        let key = test_key();
+        let body = good_body();
+        let ann = signed_for(&body, &key);
+        let src = source("atomic", 2, &body).await;
+        let (dir, state, opts) = updater("atomic", &ann, &key, auto_config(), &addrs(&[&src])).await;
+        let mut update = UpdateLoop::new(state, opts);
+
+        let out = update.tick().await.unwrap();
+        assert_eq!(out.after, ReleaseState::Waiting, "a write happened");
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n == "update-state.json"), "{names:?}");
+        assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+        assert_eq!(load_update_state(&dir).unwrap().state, ReleaseState::Waiting);
+
+        // downloading → staged: two more writes, still no tmp
+        let out = update.tick().await.unwrap();
+        assert_eq!(out.after, ReleaseState::Staged, "{}", out.reason);
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+        let on_disk = load_update_state(&dir).unwrap();
+        assert_eq!(on_disk.state, ReleaseState::Staged);
+        assert!(on_disk.updated_at > 0, "updated_at is written");
+        cleanup(&[&dir, &src.dir]);
+    }
+
+    /// 13. The spawned task: `tick_secs = 1`, no jitter, the stand of test
+    /// 5 — within 6 s the file says `staged`.
+    #[tokio::test]
+    async fn spawn_update_loop_reaches_staged() {
+        let key = test_key();
+        let body = good_body();
+        let ann = signed_for(&body, &key);
+        let src = source("spawn", 2, &body).await;
+        let (dir, state, mut opts) = updater("spawn", &ann, &key, auto_config(), &addrs(&[&src])).await;
+        opts.tick_secs = 1;
+        let handle = spawn_update_loop(state, opts);
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut staged = None;
+        while staged.is_none() && Instant::now() < deadline {
+            staged = load_update_state(&dir)
+                .ok()
+                .filter(|st| st.state == ReleaseState::Staged);
+            if staged.is_none() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        handle.abort();
+        let staged = staged.expect("staged within 6 s");
+        assert_eq!(staged.target, Some(v(TARGET)));
+        assert_eq!(std::fs::read(staged_file(&dir)).unwrap(), body);
+        assert_eq!(hits(&src), 1, "one request");
+        cleanup(&[&dir, &src.dir]);
     }
 }
