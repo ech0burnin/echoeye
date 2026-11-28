@@ -2391,6 +2391,122 @@ pub async fn finish_gate_now(
     finish_gate(dir, state, verdict, &facts, env).await
 }
 
+// ---------------------------------------------------------------------------
+// Stage 7a: local update settings, `<dir>/update.toml` (DECISIONS §9).
+// A SEPARATE file, never an `[update]` section of network.toml: 0.2.0 has
+// `deny_unknown_fields` on NetworkConfig, so a section written by 0.3.0
+// would break 0.2.0 on the first rollback. Read by the daemon at start
+// (`cli::run`, before the update loop) and written by the daemon ONLY —
+// here, through `POST /api/release/mode` / `/api/release/pin`, always
+// tmp + rename. persist of network.toml never touches it; it never enters
+// gossip or admin_hash. The update loop, `Tick` and `StepFacts.mode` are
+// stage 7b.
+// ---------------------------------------------------------------------------
+
+/// `<dir>/update.toml` — local update settings of THIS node; the daemon is
+/// the only writer.
+pub const UPDATE_CONFIG_FILENAME: &str = "update.toml";
+
+/// Path of `<dir>/update.toml`.
+pub fn update_config_path(dir: &Path) -> PathBuf {
+    dir.join(UPDATE_CONFIG_FILENAME)
+}
+
+/// Local update settings of THIS node (DECISIONS §9). No
+/// `deny_unknown_fields`: a key written by a newer binary is ignored, not a
+/// reason to drop the whole file. The container-level `#[serde(default)]`
+/// fills every MISSING field from [`UpdateConfig::default`] — a per-field
+/// default would give `0` where the table says 9 or 300.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Update policy; `manual` by default — nothing is downloaded or
+    /// installed on its own until the operator opts in.
+    pub mode: UpdateMode,
+    /// Hold THIS version: installing any other is `blocked: pin <v>`.
+    /// `None` = no pin; the key is then absent from the file. The same
+    /// string adapter as the versions of `update-state.json` (the
+    /// `semver/serde` feature is not enabled).
+    #[serde(with = "version_opt_json")]
+    pub pin: Option<semver::Version>,
+    /// Rollout wave of this node (DECISIONS §4); the lone node of a
+    /// single-node mesh runs wave 0.
+    pub wave: u32,
+    /// How long the younger wave must be healthy-on-target before this
+    /// node follows, secs.
+    pub soak_secs: u64,
+    /// Fallback wait when no younger wave is visible, secs.
+    pub fallback_secs: u64,
+    /// Health gate window, secs; the gate runs with [`gate_window_secs`],
+    /// never shorter than [`HEALTH_ALIVE_SECS`].
+    pub health_secs: u64,
+}
+
+impl Default for UpdateConfig {
+    /// The table of DECISIONS §9: manual, no pin, wave 9, soak 300 s,
+    /// fallback 1200 s, health window [`HEALTH_GATE_SECS`].
+    fn default() -> Self {
+        UpdateConfig {
+            mode: UpdateMode::Manual,
+            pin: None,
+            wave: 9,
+            soak_secs: 300,
+            fallback_secs: 1200,
+            health_secs: HEALTH_GATE_SECS,
+        }
+    }
+}
+
+/// What [`load_update_config`] read: the settings in effect plus the reason
+/// they are the defaults, when the file was unusable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedConfig {
+    /// The settings in effect.
+    pub config: UpdateConfig,
+    /// `Some(text)` when the file exists but could not be used: the node
+    /// keeps ALL defaults (so it stays in `manual` — nothing starts on its
+    /// own) and the caller logs the text.
+    pub problem: Option<String>,
+}
+
+/// Read `<dir>/update.toml`. No file → defaults, no problem. Unreadable or
+/// malformed (bad TOML, unknown `mode`, a non-semver `pin`) → ALL defaults
+/// plus `problem`: a half-understood file must not switch the policy on the
+/// strength of the fields that happened to parse. Never panics.
+pub fn load_update_config(dir: &Path) -> LoadedConfig {
+    let path = update_config_path(dir);
+    let parsed = match read_text_optional(&path) {
+        Ok(Some(text)) => {
+            toml::from_str::<UpdateConfig>(&text).map_err(|e| format!("{}: {e}", path.display()))
+        }
+        Ok(None) => Ok(UpdateConfig::default()),
+        Err(e) => Err(format!("{e:#}")),
+    };
+    match parsed {
+        Ok(config) => LoadedConfig { config, problem: None },
+        Err(problem) => LoadedConfig {
+            config: UpdateConfig::default(),
+            problem: Some(problem),
+        },
+    }
+}
+
+/// Write `<dir>/update.toml` atomically ([`write_text_atomic`]: the text
+/// goes to `update.toml.tmp` first, then `rename(2)` swaps it in). The
+/// daemon is the only writer. A missing directory is an error — it is never
+/// created here.
+pub fn save_update_config(dir: &Path, cfg: &UpdateConfig) -> Result<()> {
+    let text = toml::to_string(cfg).context("serialize update.toml")?;
+    write_text_atomic(&update_config_path(dir), &text)
+}
+
+/// The gate window to run with for `cfg`: `health_secs`, but never shorter
+/// than [`HEALTH_ALIVE_SECS`] — a window the alive item alone cannot pass
+/// would roll back a healthy binary.
+pub fn gate_window_secs(cfg: &UpdateConfig) -> u64 {
+    cfg.health_secs.max(HEALTH_ALIVE_SECS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5918,5 +6034,257 @@ mod gate_tests {
         assert!(text.contains("HealthGate"), "{text}");
         assert_eq!(current_version(&dir).unwrap(), Some(old.clone()));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+// ===========================================================================
+// Stage 7a tests: `<dir>/update.toml` — defaults, load, save, gate window.
+// ===========================================================================
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    /// Fresh `<tmp>/em-updcfg-<name>-<pid>`; the test removes it at the end.
+    fn tmpdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("em-updcfg-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn v(s: &str) -> semver::Version {
+        semver::Version::parse(s).unwrap()
+    }
+
+    fn write(dir: &Path, text: &str) {
+        std::fs::write(update_config_path(dir), text).unwrap();
+    }
+
+    #[test]
+    fn update_config_defaults_are_manual_no_pin_wave_nine() {
+        let cfg = UpdateConfig::default();
+        assert_eq!(cfg.mode, UpdateMode::Manual);
+        assert_eq!(cfg.pin, None);
+        assert_eq!(cfg.wave, 9);
+        assert_eq!(cfg.soak_secs, 300);
+        assert_eq!(cfg.fallback_secs, 1200);
+        assert_eq!(cfg.health_secs, 120);
+    }
+
+    #[test]
+    fn update_config_load_missing_file_gives_defaults_without_problem() {
+        let dir = tmpdir("missing");
+        let loaded = load_update_config(&dir);
+        assert_eq!(
+            loaded,
+            LoadedConfig {
+                config: UpdateConfig::default(),
+                problem: None,
+            }
+        );
+        assert!(!update_config_path(&dir).exists(), "loading must not create the file");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_config_load_reads_every_field() {
+        // The example of DECISIONS §9, verbatim.
+        let dir = tmpdir("every-field");
+        write(
+            &dir,
+            r#"# <dir>/update.toml — локальные настройки обновления; читает и пишет только демон
+mode = "auto"          # auto | staged | manual
+pin = "0.3.0"          # или без строки = нет пина
+wave = 1
+soak_secs = 300
+fallback_secs = 1200
+health_secs = 120
+"#,
+        );
+        let loaded = load_update_config(&dir);
+        assert_eq!(loaded.problem, None);
+        assert_eq!(
+            loaded.config,
+            UpdateConfig {
+                mode: UpdateMode::Auto,
+                pin: Some(v("0.3.0")),
+                wave: 1,
+                soak_secs: 300,
+                fallback_secs: 1200,
+                health_secs: 120,
+            }
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_config_load_partial_file_fills_defaults() {
+        let dir = tmpdir("partial");
+        write(&dir, "wave = 2\n");
+        let loaded = load_update_config(&dir);
+        assert_eq!(loaded.problem, None);
+        assert_eq!(
+            loaded.config,
+            UpdateConfig {
+                wave: 2,
+                ..UpdateConfig::default()
+            }
+        );
+        assert_eq!(loaded.config.mode, UpdateMode::Manual);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_config_load_ignores_unknown_keys() {
+        // A file written by a newer binary must still load — the opposite
+        // of what an `[update]` section in network.toml would do to 0.2.0.
+        let dir = tmpdir("unknown-keys");
+        write(
+            &dir,
+            r#"mode = "staged"
+wave = 4
+future_flag = true
+[future_table]
+key = "value"
+"#,
+        );
+        let loaded = load_update_config(&dir);
+        assert_eq!(loaded.problem, None);
+        assert_eq!(loaded.config.mode, UpdateMode::Staged);
+        assert_eq!(loaded.config.wave, 4);
+        assert_eq!(loaded.config.pin, None);
+        assert_eq!(loaded.config.soak_secs, 300);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_config_load_malformed_file_gives_defaults_with_problem() {
+        let dir = tmpdir("malformed");
+        write(&dir, "this is not TOML (((\n");
+        let loaded = load_update_config(&dir);
+        assert_eq!(loaded.config, UpdateConfig::default());
+        assert_eq!(loaded.config.mode, UpdateMode::Manual, "a broken file keeps the node in manual");
+        let problem = loaded.problem.expect("a malformed file must be reported");
+        assert!(problem.contains(&update_config_path(&dir).display().to_string()), "{problem}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_config_load_bad_mode_or_pin_gives_defaults_with_problem() {
+        // `off` is not a v1 mode; and the fields that DID parse (`wave`)
+        // must not survive a rejected file.
+        let dir = tmpdir("bad-mode");
+        write(&dir, "mode = \"off\"\nwave = 3\n");
+        let loaded = load_update_config(&dir);
+        assert_eq!(loaded.config, UpdateConfig::default());
+        assert_eq!(loaded.config.wave, 9);
+        assert!(loaded.problem.is_some(), "`off` must be reported, not guessed");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let dir = tmpdir("bad-pin");
+        write(&dir, "mode = \"auto\"\npin = \"not-a-version\"\n");
+        let loaded = load_update_config(&dir);
+        assert_eq!(loaded.config, UpdateConfig::default());
+        assert_eq!(loaded.config.mode, UpdateMode::Manual);
+        assert!(loaded.problem.is_some(), "a non-semver pin must be reported");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_config_save_then_load_roundtrip() {
+        let dir = tmpdir("roundtrip");
+        let pinned = UpdateConfig {
+            mode: UpdateMode::Staged,
+            pin: Some(v("0.3.0")),
+            wave: 0,
+            soak_secs: 60,
+            fallback_secs: 90,
+            health_secs: 45,
+        };
+        save_update_config(&dir, &pinned).unwrap();
+        let loaded = load_update_config(&dir);
+        assert_eq!(loaded.problem, None);
+        assert_eq!(loaded.config, pinned);
+
+        // No pin → no `pin` line at all (the key is omitted, not emptied).
+        let unpinned = UpdateConfig {
+            pin: None,
+            ..pinned
+        };
+        save_update_config(&dir, &unpinned).unwrap();
+        let text = std::fs::read_to_string(update_config_path(&dir)).unwrap();
+        assert!(!text.contains("pin"), "no pin must mean no pin line: {text}");
+        assert!(text.contains("mode = \"staged\""), "{text}");
+        assert_eq!(load_update_config(&dir).config, unpinned);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_config_save_is_atomic_and_leaves_no_tmp() {
+        let dir = tmpdir("atomic");
+        let path = update_config_path(&dir);
+        let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+        save_update_config(&dir, &UpdateConfig::default()).unwrap();
+        assert!(path.is_file());
+        assert!(!tmp.exists(), "the tmp file must be renamed away");
+        // Over an existing file: still exactly one file, still no tmp.
+        save_update_config(&dir, &UpdateConfig { wave: 1, ..UpdateConfig::default() }).unwrap();
+        assert!(!tmp.exists());
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![UPDATE_CONFIG_FILENAME.to_string()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_config_save_never_touches_network_toml() {
+        let dir = tmpdir("network-intact");
+        let network = dir.join("network.toml");
+        std::fs::write(&network, b"# known bytes\nrevision = 7\n").unwrap();
+        let before = std::fs::read(&network).unwrap();
+        let cfg = UpdateConfig {
+            mode: UpdateMode::Auto,
+            ..UpdateConfig::default()
+        };
+        save_update_config(&dir, &cfg).unwrap();
+        assert_eq!(
+            std::fs::read(&network).unwrap(),
+            before,
+            "network.toml must stay byte-identical"
+        );
+        let path = update_config_path(&dir);
+        assert_eq!(path, dir.join("update.toml"));
+        assert_eq!(path.file_name().unwrap().to_str(), Some(UPDATE_CONFIG_FILENAME));
+        assert_eq!(load_update_config(&dir).config, cfg);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_config_save_missing_dir_is_error() {
+        let dir = std::env::temp_dir().join(format!("em-updcfg-absent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = save_update_config(&dir, &UpdateConfig::default()).unwrap_err();
+        assert!(!dir.exists(), "save must not create the directory");
+        let text = format!("{err:#}");
+        assert!(text.contains("update.toml"), "{text}");
+    }
+
+    #[test]
+    fn gate_window_is_never_shorter_than_alive_secs() {
+        assert_eq!(HEALTH_ALIVE_SECS, 30);
+        let window = |health_secs| {
+            gate_window_secs(&UpdateConfig {
+                health_secs,
+                ..UpdateConfig::default()
+            })
+        };
+        assert_eq!(window(0), 30);
+        assert_eq!(window(10), 30);
+        assert_eq!(window(120), 120);
+        assert_eq!(window(300), 300);
+        assert_eq!(gate_window_secs(&UpdateConfig::default()), 120);
     }
 }

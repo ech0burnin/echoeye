@@ -214,6 +214,26 @@ pub async fn run(dir: &str) -> Result<()> {
         }
     }
 
+    // Stage 7a: local update settings from `<dir>/update.toml`, read
+    // before anything update-related runs. No file → defaults (`manual`
+    // — nothing starts on its own). A malformed file is the same defaults
+    // plus a warning: the node stays in `manual`, it never guesses a
+    // policy from the fields that happened to parse.
+    {
+        let loaded = crate::release::load_update_config(dir_path);
+        if let Some(problem) = &loaded.problem {
+            tracing::warn!(%problem, "update.toml unusable: using defaults (mode manual)");
+        }
+        tracing::info!(
+            mode = ?loaded.config.mode,
+            pin = ?loaded.config.pin,
+            wave = loaded.config.wave,
+            health_secs = crate::release::gate_window_secs(&loaded.config),
+            "update settings loaded"
+        );
+        state.set_update_config(loaded.config);
+    }
+
     // Binary releases (stage 6b-2): the start half of the update state
     // machine — read the markers, feed `Started`, save the state — and,
     // when THIS process is the candidate (state `Pending` under its own
@@ -252,8 +272,11 @@ pub async fn run(dir: &str) -> Result<()> {
                     } else {
                         None
                     };
+                // Stage 7a: the gate window comes from update.toml (never
+                // shorter than the alive item), not from the constant.
                 let opts = crate::release::GateOptions {
                     gossip,
+                    health_secs: crate::release::gate_window_secs(&state.update_config()),
                     ..crate::release::GateOptions::new(format!("127.0.0.1:{}", cfg.net.listen_port))
                 };
                 let client = NodeClient::new(

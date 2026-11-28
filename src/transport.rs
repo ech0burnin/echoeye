@@ -109,6 +109,14 @@ pub struct NodeState {
     /// built in `cli::run`: the counter is above its start-time base).
     /// Runtime-only state: never persisted, never part of admin_hash.
     pub gossip_ok_rounds: std::sync::atomic::AtomicU64,
+    /// Binary releases (stage 7a): the local update settings of THIS node,
+    /// the in-memory copy of `<dir>/update.toml` (persist_path parent).
+    /// Loaded by `cli::run` at start and changed by
+    /// `POST /api/release/mode` / `/api/release/pin`, which write the file
+    /// FIRST and swap this copy only after that. Runtime-only: never
+    /// written into network.toml, never part of admin_hash, never sent in
+    /// gossip (not added to the gossip reply either).
+    pub update_config: Arc<RwLock<crate::release::UpdateConfig>>,
 }
 
 impl NodeState {
@@ -134,6 +142,7 @@ impl NodeState {
             tunnels: tokio::sync::Mutex::new(None),
             events,
             gossip_ok_rounds: std::sync::atomic::AtomicU64::new(0),
+            update_config: Arc::new(RwLock::new(crate::release::UpdateConfig::default())),
         }
     }
 
@@ -157,6 +166,7 @@ impl NodeState {
             tunnels: tokio::sync::Mutex::new(None),
             events,
             gossip_ok_rounds: std::sync::atomic::AtomicU64::new(0),
+            update_config: Arc::new(RwLock::new(crate::release::UpdateConfig::default())),
         }
     }
 
@@ -295,6 +305,20 @@ impl NodeState {
     #[cfg(test)]
     pub fn set_release_pubkey(&self, key: Option<ed25519_dalek::VerifyingKey>) {
         *self.release_pubkey.write().unwrap() = key;
+    }
+
+    /// Stage 7a: replace the in-memory update settings. The caller has
+    /// already persisted them to `update.toml` (`save_update_config`) or
+    /// just read them from it — memory follows the file, never the other
+    /// way round.
+    pub fn set_update_config(&self, cfg: crate::release::UpdateConfig) {
+        *self.update_config.write().unwrap() = cfg;
+    }
+
+    /// Stage 7a: the update settings in effect on THIS node (a copy — no
+    /// guard outlives this call).
+    pub fn update_config(&self) -> crate::release::UpdateConfig {
+        self.update_config.read().unwrap().clone()
     }
 
     /// Atomically persist the current config view (tmp file + rename).
@@ -1005,6 +1029,129 @@ async fn channel_clear(State(state): State<Arc<NodeState>>) -> Response {
     }
 }
 
+/// Stage 7a: both `POST /api/release/mode` and `/pin` take a JSON object;
+/// `Err` carries the 400 text.
+fn update_body_check(body: &serde_json::Value) -> Result<(), String> {
+    if body.is_object() {
+        Ok(())
+    } else {
+        Err("тело запроса должно быть JSON-объектом, например {\"mode\": \"staged\"}".into())
+    }
+}
+
+/// Stage 7a: the `mode` of a `POST /api/release/mode` body. `off` is not a
+/// v1 mode (`manual` is its replacement); anything but one of the three
+/// names is a bad body.
+fn update_mode_from_body(body: &serde_json::Value) -> Result<crate::release::UpdateMode, String> {
+    let Some(value) = body.get("mode") else {
+        return Err("mode: ключ отсутствует, ожидается {\"mode\": \"auto|staged|manual\"}".into());
+    };
+    let Some(name) = value.as_str() else {
+        return Err(format!("mode: ожидается строка auto | staged | manual, получено {value}"));
+    };
+    match name {
+        "auto" => Ok(crate::release::UpdateMode::Auto),
+        "staged" => Ok(crate::release::UpdateMode::Staged),
+        "manual" => Ok(crate::release::UpdateMode::Manual),
+        other => Err(format!(
+            "mode: неизвестный режим «{other}» (режима off в v1 нет), допустимы auto | staged | manual"
+        )),
+    }
+}
+
+/// Stage 7a: the `pin` of a `POST /api/release/pin` body: `"0.3.0"` holds
+/// that version, `null` or a missing key clears the pin, anything else is
+/// a bad body.
+fn update_pin_from_body(body: &serde_json::Value) -> Result<Option<semver::Version>, String> {
+    match body.get("pin") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => semver::Version::parse(s)
+            .map(Some)
+            .map_err(|e| format!("pin: «{s}» не semver-версия: {e}")),
+        Some(other) => Err(format!("pin: ожидается версия-строка или null, получено {other}")),
+    }
+}
+
+/// Stage 7a: install `next` as THIS node's update settings: write
+/// `update.toml` next to network.toml FIRST, swap the in-memory copy only
+/// after the file is on disk (a failed write keeps the previous settings in
+/// memory), then log what changed. A node without a persist dir has
+/// nowhere to keep the file → 503; nothing is created or changed then.
+/// Sync `std::fs` through `save_update_config`, like `persist`.
+fn update_config_store(
+    state: &NodeState,
+    next: crate::release::UpdateConfig,
+) -> Result<crate::release::UpdateConfig, (StatusCode, String)> {
+    let Some(dir) = state.persist_path.as_deref().and_then(|p| p.parent()) else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "у этой ноды нет каталога persist (network.toml): настройки обновления хранить некуда"
+                .to_string(),
+        ));
+    };
+    let file = crate::release::update_config_path(dir);
+    if let Err(e) = crate::release::save_update_config(dir, &next) {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("не удалось записать {}: {e:#}", file.display()),
+        ));
+    }
+    state.set_update_config(next.clone());
+    tracing::info!(
+        file = %file.display(),
+        mode = ?next.mode,
+        pin = ?next.pin,
+        "update settings changed via API"
+    );
+    Ok(next)
+}
+
+/// `POST /api/release/mode` (auth'd, any node — the policy of THIS node,
+/// not the parent's): body `{"mode": "auto" | "staged" | "manual"}`. The
+/// daemon writes `update.toml`, then the in-memory copy; reply = the saved
+/// `UpdateConfig`. `off` is not a v1 mode → 400.
+async fn release_mode(
+    State(state): State<Arc<NodeState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let parsed = update_body_check(&body).and_then(|()| update_mode_from_body(&body));
+    let mode = match parsed {
+        Ok(mode) => mode,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    let next = crate::release::UpdateConfig {
+        mode,
+        ..state.update_config()
+    };
+    match update_config_store(&state, next) {
+        Ok(saved) => Json(saved).into_response(),
+        Err((code, msg)) => (code, msg).into_response(),
+    }
+}
+
+/// `POST /api/release/pin` (auth'd, any node): body `{"pin": "0.3.0"}`
+/// holds that version, `{"pin": null}` or `{}` clears the pin. Same order
+/// as [`release_mode`]: file first, memory second; reply = the saved
+/// `UpdateConfig`.
+async fn release_pin(
+    State(state): State<Arc<NodeState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let parsed = update_body_check(&body).and_then(|()| update_pin_from_body(&body));
+    let pin = match parsed {
+        Ok(pin) => pin,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    let next = crate::release::UpdateConfig {
+        pin,
+        ..state.update_config()
+    };
+    match update_config_store(&state, next) {
+        Ok(saved) => Json(saved).into_response(),
+        Err((code, msg)) => (code, msg).into_response(),
+    }
+}
+
 /// M2.5: unauthenticated root — point a browser at the elected parent.
 /// 307 to the parent's address when known; otherwise a JSON hint with the
 /// parent id/name and the next hop (NAT'd parent case).
@@ -1486,6 +1633,23 @@ pub fn router(state: Arc<NodeState>) -> Router {
         .route(
             "/api/release/bin",
             get(release_bin).route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            )),
+        )
+        // Stage 7a: local update settings of THIS node (`update.toml` next
+        // to network.toml) — any node, not parent-only: each operator
+        // sets their own node's policy.
+        .route(
+            "/api/release/mode",
+            post(release_mode).route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            )),
+        )
+        .route(
+            "/api/release/pin",
+            post(release_pin).route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 auth_middleware,
             )),
@@ -3518,5 +3682,166 @@ mod tests {
 
         // Empty list is fine.
         assert!(order_release_sources(Vec::new()).is_empty());
+    }
+
+    // ---------- Stage 7a: update settings over HTTP ----------
+
+    /// A persisting node whose `<tmp>/em-updapi-<name>-<pid>/network.toml`
+    /// is on disk (there is something to compare byte-for-byte); the test
+    /// removes the dir at the end.
+    fn update_api_node(name: &str) -> (Arc<NodeState>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("em-updapi-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = NetworkConfig::bootstrap("test-secret".into(), "n1".into());
+        let path = dir.join("network.toml");
+        cfg.save(&path).unwrap();
+        (Arc::new(NodeState::with_persist(cfg, path)), dir)
+    }
+
+    /// Serve `router(state)` on a random loopback port; returns its address.
+    async fn serve_update_api(state: &Arc<NodeState>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = state.clone();
+        tokio::spawn(async move { axum::serve(listener, router(srv)).await.unwrap() });
+        format!("127.0.0.1:{port}")
+    }
+
+    /// Authorized `POST` of a JSON body, as a node's own CLI sends it.
+    async fn post_authorized(
+        client: &NodeClient,
+        addr: &str,
+        route: &str,
+        body: &serde_json::Value,
+    ) -> reqwest::Response {
+        client
+            .http
+            .post(format!("http://{addr}{route}"))
+            .headers(client.auth_headers())
+            .json(body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn release_mode_endpoint_writes_update_toml_and_keeps_network_toml_intact() {
+        // The stage-7 criterion of DECISIONS §9: a mode change lands in
+        // update.toml, and a persist (what a gossip round does after a
+        // merge) leaves network.toml byte-for-byte what it was.
+        let (state, dir) = update_api_node("mode");
+        let network = dir.join("network.toml");
+        let before = std::fs::read(&network).unwrap();
+        let client = NodeClient::new("test-secret".into(), 1);
+        let addr = serve_update_api(&state).await;
+
+        // No token -> the middleware guards the route, nothing is written.
+        let r = reqwest::Client::new()
+            .post(format!("http://{addr}/api/release/mode"))
+            .json(&json!({"mode": "staged"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+        assert!(!crate::release::update_config_path(&dir).exists());
+
+        let r = post_authorized(&client, &addr, "/api/release/mode", &json!({"mode": "staged"})).await;
+        assert!(r.status().is_success(), "{}", r.status());
+        let cfg: crate::release::UpdateConfig = r.json().await.unwrap();
+        assert_eq!(cfg.mode, crate::release::UpdateMode::Staged);
+        assert_eq!(cfg.pin, None);
+
+        let update = crate::release::update_config_path(&dir);
+        assert!(update.is_file(), "update.toml must appear next to network.toml");
+        assert_eq!(
+            crate::release::load_update_config(&dir).config.mode,
+            crate::release::UpdateMode::Staged
+        );
+        let update_before = std::fs::read(&update).unwrap();
+
+        state.persist();
+        assert_eq!(std::fs::read(&network).unwrap(), before, "network.toml must stay byte-identical");
+        assert_eq!(
+            std::fs::read(&update).unwrap(),
+            update_before,
+            "persist must not rewrite update.toml"
+        );
+        assert_eq!(state.update_config().mode, crate::release::UpdateMode::Staged);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn release_pin_endpoint_sets_and_clears_pin() {
+        let (state, dir) = update_api_node("pin");
+        let client = NodeClient::new("test-secret".into(), 1);
+        let addr = serve_update_api(&state).await;
+        let file = crate::release::update_config_path(&dir);
+
+        let r = post_authorized(&client, &addr, "/api/release/pin", &json!({"pin": "0.3.0"})).await;
+        assert!(r.status().is_success(), "{}", r.status());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("pin = \"0.3.0\""), "{text}");
+        assert_eq!(state.update_config().pin, Some(semver::Version::parse("0.3.0").unwrap()));
+        assert_eq!(
+            state.update_config().mode,
+            crate::release::UpdateMode::Manual,
+            "a pin leaves the mode alone"
+        );
+
+        let r = post_authorized(&client, &addr, "/api/release/pin", &json!({"pin": null})).await;
+        assert!(r.status().is_success(), "{}", r.status());
+        let cfg: crate::release::UpdateConfig = r.json().await.unwrap();
+        assert_eq!(cfg.pin, None);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("pin"), "a cleared pin leaves no pin line: {text}");
+        assert_eq!(state.update_config().pin, None);
+
+        // An empty object clears the pin as well.
+        let r = post_authorized(&client, &addr, "/api/release/pin", &json!({"pin": "0.3.0"})).await;
+        assert!(r.status().is_success());
+        assert_eq!(state.update_config().pin, Some(semver::Version::parse("0.3.0").unwrap()));
+        let r = post_authorized(&client, &addr, "/api/release/pin", &json!({})).await;
+        assert!(r.status().is_success());
+        assert_eq!(state.update_config().pin, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn release_mode_endpoint_rejects_bad_body_and_keeps_previous_config() {
+        let (state, dir) = update_api_node("bad-body");
+        let client = NodeClient::new("test-secret".into(), 1);
+        let addr = serve_update_api(&state).await;
+
+        // Start from a non-default config so "unchanged" is a real check.
+        let r = post_authorized(&client, &addr, "/api/release/mode", &json!({"mode": "auto"})).await;
+        assert!(r.status().is_success());
+        let before = state.update_config();
+        assert_eq!(before.mode, crate::release::UpdateMode::Auto);
+        let file_before = std::fs::read(crate::release::update_config_path(&dir)).unwrap();
+
+        for body in [
+            json!({"mode": "off"}),
+            json!({"mode": 1}),
+            json!({}),
+            json!("manual"),
+            json!([1]),
+        ] {
+            let r = post_authorized(&client, &addr, "/api/release/mode", &body).await;
+            assert_eq!(r.status(), 400, "{body} must be a 400, got {}", r.status());
+            assert_eq!(state.update_config(), before, "{body} must not change the settings");
+        }
+        // A bad pin is rejected the same way; pin and mode untouched.
+        for body in [json!({"pin": "not-a-version"}), json!({"pin": 1})] {
+            let r = post_authorized(&client, &addr, "/api/release/pin", &body).await;
+            assert_eq!(r.status(), 400, "{body} must be a 400, got {}", r.status());
+            assert_eq!(state.update_config(), before, "{body} must not change the settings");
+        }
+        assert_eq!(
+            std::fs::read(crate::release::update_config_path(&dir)).unwrap(),
+            file_before,
+            "rejected requests must not touch update.toml"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
