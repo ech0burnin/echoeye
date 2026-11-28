@@ -773,6 +773,930 @@ pub fn prune_releases(
     Ok(removed)
 }
 
+// ---------------------------------------------------------------------------
+// Update state machine (DECISIONS.md §3–4) — the pure part, stage 6a.
+//
+// Everything from here to `mod tests` is I/O-free: no files, no processes,
+// no clock. Time is only the `now_secs` argument. The file markers
+// `.pending`/`.attempt`, the restart, the health gate itself and the
+// `update-state.json` read/write are stage 6b — it calls [`update_step`]
+// with the facts it observed. `[update]` config, the update loop and
+// `relstat` in gossip are stages 7–8.
+// ---------------------------------------------------------------------------
+
+/// Serde adapter: `semver::Version` ⇄ JSON string `"0.3.0"` — the same wire
+/// form the `semver/serde` feature gives. The feature is NOT enabled in
+/// Cargo.toml (and stage 6a may not touch it), so the adapter is local.
+mod version_json {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &semver::Version, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&v.to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<semver::Version, D::Error> {
+        let s = String::deserialize(d)?;
+        semver::Version::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Serde adapter: `Option<semver::Version>` ⇄ `"0.3.0" | null`.
+mod version_opt_json {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        v: &Option<semver::Version>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(v) => s.serialize_some(&v.to_string()),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<semver::Version>, D::Error> {
+        let s: Option<String> = Option::deserialize(d)?;
+        s.map(|s| semver::Version::parse(&s).map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
+
+/// Serde adapter: `Vec<semver::Version>` ⇄ `["0.3.0", ...]`.
+mod version_vec_json {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &[semver::Version], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(v.iter().map(ToString::to_string))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<semver::Version>, D::Error> {
+        let xs: Vec<String> = Vec::deserialize(d)?;
+        xs.iter()
+            .map(|x| semver::Version::parse(x).map_err(serde::de::Error::custom))
+            .collect()
+    }
+}
+
+/// Update policy of THIS node (`[update] mode`, read in stage 7). There is
+/// no `off`: `manual` is its replacement — such a node downloads nothing
+/// and never installs on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateMode {
+    /// Download, apply and restart without a human.
+    Auto,
+    /// Download and verify; the switch is the operator's `release apply <v>`.
+    Staged,
+    /// Nothing is downloaded or installed on its own.
+    #[default]
+    Manual,
+}
+
+/// Node state in the update diagram (DECISIONS.md §3). JSON is kebab-case.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReleaseState {
+    /// Nothing to do; the next `Tick` re-evaluates gossip.
+    #[default]
+    Idle,
+    /// Target chosen, waiting for the wave (DECISIONS §4, rules Б→П→F→Ж).
+    Waiting,
+    /// A stream from one of the sources is in progress.
+    Downloading,
+    /// `releases/<target>/` verified; waiting for the moment to apply.
+    Staged,
+    /// Candidate: `current` switched, process restarted, health gate running.
+    Pending,
+    /// Gate passed; running the target.
+    Healthy,
+    /// Gate failed: `current` goes back to `previous`, a restart follows.
+    RollingBack,
+    /// Running `previous` after a rollback.
+    RolledBack,
+    /// The newest manifest is not eligible (`reason` = the first false
+    /// condition); re-evaluated on every `Tick`.
+    Blocked,
+    /// Download failed for good: attempts used up and ≥ 2 bad sources.
+    Failed,
+}
+
+impl ReleaseState {
+    /// Every state, in the order the enum lists them — for round-trip tests.
+    pub const ALL: [ReleaseState; 10] = [
+        ReleaseState::Idle,
+        ReleaseState::Waiting,
+        ReleaseState::Downloading,
+        ReleaseState::Staged,
+        ReleaseState::Pending,
+        ReleaseState::Healthy,
+        ReleaseState::RollingBack,
+        ReleaseState::RolledBack,
+        ReleaseState::Blocked,
+        ReleaseState::Failed,
+    ];
+
+    /// The JSON spelling of the state (same strings as serde's kebab-case).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ReleaseState::Idle => "idle",
+            ReleaseState::Waiting => "waiting",
+            ReleaseState::Downloading => "downloading",
+            ReleaseState::Staged => "staged",
+            ReleaseState::Pending => "pending",
+            ReleaseState::Healthy => "healthy",
+            ReleaseState::RollingBack => "rolling-back",
+            ReleaseState::RolledBack => "rolled-back",
+            ReleaseState::Blocked => "blocked",
+            ReleaseState::Failed => "failed",
+        }
+    }
+}
+
+/// How the last attempt on a version ended — `relstat.attempt.outcome`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AttemptOutcome {
+    /// Health gate passed.
+    Healthy,
+    /// Gate failed, or a restart landed on `previous` before it passed.
+    RolledBack,
+    /// The download never verified.
+    Failed,
+}
+
+/// `pending` in `update-state.json`: written BEFORE the restart. On start,
+/// `running == pending.version` means "I am the candidate, run the gate";
+/// anything else means the guard or the operator already returned
+/// `previous`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMarker {
+    /// The version being tried.
+    #[serde(with = "version_json")]
+    pub version: semver::Version,
+    /// When the marker was written, unix secs.
+    pub since: u64,
+}
+
+/// `last_attempt` in `update-state.json` — the source of `relstat.attempt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptRecord {
+    /// The version that was tried.
+    #[serde(with = "version_json")]
+    pub version: semver::Version,
+    /// How it ended.
+    pub outcome: AttemptOutcome,
+    /// Why it ended so (gate reason, download error...).
+    pub reason: String,
+    /// When the outcome was recorded, unix secs.
+    pub at: u64,
+}
+
+/// `attempt` in `relstat` — version and outcome only; the reason stays local.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeAttempt {
+    /// The version that was tried.
+    #[serde(with = "version_json")]
+    pub version: semver::Version,
+    /// How it ended.
+    pub outcome: AttemptOutcome,
+}
+
+/// `<dir>/update-state.json` (DECISIONS.md §3): written only by the daemon
+/// (tmp + rename) at every transition, read at start and for `status`; the
+/// launcher reads `pending` but writes only its own `.attempt` counter.
+/// No `deny_unknown_fields`; every field has a default, so an older or
+/// newer file still loads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateState {
+    /// Current state of the diagram.
+    #[serde(default)]
+    pub state: ReleaseState,
+    /// The version being worked on.
+    #[serde(default, with = "version_opt_json")]
+    pub target: Option<semver::Version>,
+    /// Candidate marker — `Some` only between the switch and the end of the
+    /// gate.
+    #[serde(default)]
+    pub pending: Option<PendingMarker>,
+    /// Rollback target; `releases/<previous>/` must exist.
+    #[serde(default, with = "version_opt_json")]
+    pub previous: Option<semver::Version>,
+    /// Outcome of the last attempt; kept after `pending` is cleared.
+    #[serde(default)]
+    pub last_attempt: Option<AttemptRecord>,
+    /// Local deny-list: versions with a rolled-back/failed outcome, until
+    /// `release unblock <v>` or a newer version.
+    #[serde(default, with = "version_vec_json")]
+    pub blocked: Vec<semver::Version>,
+    /// Reason of the current state — for `status` and the UI.
+    #[serde(default)]
+    pub reason: String,
+    /// When the `target` manifest first appeared — the fallback timer's
+    /// anchor (DECISIONS §4).
+    #[serde(default)]
+    pub target_seen_at: Option<u64>,
+    /// When the file was last written, unix secs.
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl UpdateState {
+    /// A fresh document: `Idle`, everything empty, written at `now_secs`.
+    pub fn new(now_secs: u64) -> UpdateState {
+        UpdateState {
+            state: ReleaseState::Idle,
+            target: None,
+            pending: None,
+            previous: None,
+            last_attempt: None,
+            blocked: Vec::new(),
+            reason: String::new(),
+            target_seen_at: None,
+            updated_at: now_secs,
+        }
+    }
+
+    /// This node's `relstat` for the gossip snapshot (DECISIONS §2):
+    /// `attempt` comes from `last_attempt`; `wait_reason` is the state's
+    /// `reason` in `Waiting`/`Blocked` (when non-empty), else `None`.
+    pub fn relstat(
+        &self,
+        running: &semver::Version,
+        have: Vec<semver::Version>,
+        mode: UpdateMode,
+        wave: u32,
+    ) -> NodeReleaseStatus {
+        let attempt = self.last_attempt.as_ref().map(|a| NodeAttempt {
+            version: a.version.clone(),
+            outcome: a.outcome,
+        });
+        let wait_reason = match self.state {
+            ReleaseState::Waiting | ReleaseState::Blocked if !self.reason.is_empty() => {
+                Some(self.reason.clone())
+            }
+            _ => None,
+        };
+        NodeReleaseStatus {
+            running: running.clone(),
+            have,
+            mode,
+            wave,
+            attempt,
+            wait_reason,
+        }
+    }
+}
+
+/// `relstat` of a node in the gossip snapshot (DECISIONS §2): what it runs,
+/// what it has verified on disk, and why it waits. An absent field is a
+/// legacy node (< 0.3.0); readers are lenient (`None` on an unknown shape).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeReleaseStatus {
+    /// What the node is running right now (the only required field).
+    #[serde(with = "version_json")]
+    pub running: semver::Version,
+    /// Verified `releases/<v>/` directories, staged ones included.
+    #[serde(default, with = "version_vec_json")]
+    pub have: Vec<semver::Version>,
+    /// The node's update policy.
+    #[serde(default)]
+    pub mode: UpdateMode,
+    /// The node's rollout wave (0 opens the mesh).
+    #[serde(default)]
+    pub wave: u32,
+    /// Outcome of the node's last attempt on some version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<NodeAttempt>,
+    /// Why the node is waiting or blocked; neighbours see it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_reason: Option<String>,
+}
+
+/// A neighbour's `relstat` reduced to what the wave gate needs — a view,
+/// no serde.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerRelstat {
+    /// Peer id, for `reason` texts.
+    pub node: String,
+    pub wave: u32,
+    pub running: semver::Version,
+    pub attempt: Option<NodeAttempt>,
+}
+
+impl PeerRelstat {
+    /// Build the view from a peer's full `relstat`.
+    pub fn new(node: impl Into<String>, status: &NodeReleaseStatus) -> PeerRelstat {
+        PeerRelstat {
+            node: node.into(),
+            wave: status.wave,
+            running: status.running.clone(),
+            attempt: status.attempt.clone(),
+        }
+    }
+}
+
+/// Download attempts per round before the sources count as exhausted
+/// (DECISIONS §3: «остались источники или попытки (< 3)»).
+pub const UPDATE_MAX_ATTEMPTS: usize = 3;
+
+/// Sources that gave a non-matching `sha256`/`size` before the target is
+/// declared `failed` (DECISIONS §3: «≥ 2 источников»).
+pub const UPDATE_BAD_SOURCES_TO_FAIL: usize = 2;
+
+/// A release manifest gossip brought, reduced to the facts the state
+/// machine decides on (stage 7 fills it from the verified manifest and this
+/// node's configuration).
+#[derive(Debug, Clone)]
+pub struct CandidateFacts {
+    /// The manifest's version — the install target.
+    pub version: semver::Version,
+    /// `min_runner` of this platform's artifact.
+    pub min_runner: semver::Version,
+    /// `release pin <v>`, if set.
+    pub pin: Option<semver::Version>,
+    /// A release pubkey was baked into this binary.
+    pub has_key: bool,
+    /// The manifest carries an artifact for this node's platform.
+    pub artifact_for_platform: bool,
+}
+
+/// What the daemon observed while feeding an event to [`update_step`] —
+/// the only inputs besides the state itself. No I/O happens here: stage 6b
+/// reads the files and the clock and fills this in.
+#[derive(Debug, Clone)]
+pub struct StepFacts {
+    /// Version of the running binary.
+    pub running: semver::Version,
+    /// This node's update policy.
+    pub mode: UpdateMode,
+    /// Now, unix secs — the only clock the state machine sees.
+    pub now_secs: u64,
+    /// Content of `releases/.attempt` (the launcher's restart counter).
+    pub attempt: Option<u32>,
+    /// The verified manifest candidate; `None` when gossip brought none.
+    pub candidate: Option<CandidateFacts>,
+    /// The wave gate's verdict (stage 6b calls [`wave_gate`] first).
+    pub wave_ready: bool,
+    /// The wave gate's reason (empty when ready).
+    pub wave_reason: String,
+    /// Whether `EM_UNIT_NAME` is set, i.e. an automatic restart is possible.
+    pub unit_name_set: bool,
+    /// Whether `releases/<running>/` exists on disk, i.e. a rollback target.
+    pub rollback_available: bool,
+}
+
+/// What happened since the previous step — the event half of
+/// `step(состояние, событие, факты)`.
+#[derive(Debug, Clone)]
+pub enum UpdateEvent {
+    /// The daemon started; main/cli read the markers and reports them.
+    Started,
+    /// One iteration of the update loop (15 s).
+    Tick,
+    /// The download stream finished and `size`/`sha256` matched.
+    DownloadFinished,
+    /// The stream broke or did not match.
+    DownloadFailed {
+        /// Why: hash/size mismatch, connection error...
+        reason: String,
+        /// Sources not tried yet in this round.
+        sources_left: usize,
+        /// Attempts already used in this round.
+        attempts_used: usize,
+        /// Sources that gave a non-matching `sha256`/`size` so far.
+        bad_sources: usize,
+    },
+    /// The operator ran `release apply <v>`.
+    ApplyRequested,
+    /// The health gate finished (stage 6b runs it and reports here).
+    HealthGate {
+        /// Whether every gate item passed within `health_secs`.
+        passed: bool,
+        /// Why it failed; may be empty on success.
+        reason: String,
+    },
+    /// The operator ran `release unblock <v>`.
+    Unblock(semver::Version),
+}
+
+/// Is the manifest candidate eligible as a target? `Ok(None)` = nothing to
+/// do (no candidate, or not newer than `running`); `Err(reason)` = the first
+/// false condition, checked in the order of DECISIONS §3 (row «любое
+/// условие ложно»); `Ok(Some(_))` = eligible.
+fn evaluate_candidate<'a>(
+    state: &UpdateState,
+    facts: &'a StepFacts,
+) -> Result<Option<&'a CandidateFacts>, String> {
+    let Some(candidate) = facts.candidate.as_ref() else {
+        return Ok(None);
+    };
+    if candidate.version <= facts.running {
+        return Ok(None);
+    }
+    if !matches!(facts.mode, UpdateMode::Auto | UpdateMode::Staged) {
+        return Err("manual: режим manual — узел не обновляется сам".into());
+    }
+    if !candidate.has_key {
+        return Err("нет ключа: бинарь собран без pubkey".into());
+    }
+    if facts.running < candidate.min_runner {
+        return Err(format!("too old: нужно ≥ {}", candidate.min_runner));
+    }
+    if !candidate.artifact_for_platform {
+        return Err("нет артефакта для платформы этой ноды".into());
+    }
+    if state.blocked.contains(&candidate.version) {
+        return Err(format!(
+            "заблокировано: {} в локальном списке (release unblock {})",
+            candidate.version, candidate.version
+        ));
+    }
+    if let Some(pin) = candidate
+        .pin
+        .as_ref()
+        .filter(|pin| **pin != candidate.version)
+    {
+        return Err(format!("pin {}: цель {} не совпадает", pin, candidate.version));
+    }
+    Ok(Some(candidate))
+}
+
+/// Add `v` to the deny-list unless it is already there.
+fn push_unique(list: &mut Vec<semver::Version>, v: semver::Version) {
+    if !list.contains(&v) {
+        list.push(v);
+    }
+}
+
+/// Switch the copy to `Pending`: the marker points at the target, the
+/// rollback target at what is running now, the reason is cleared. The
+/// caller has already decided the moment (auto tick or `release apply`).
+fn begin_pending(state: &mut UpdateState, facts: &StepFacts) -> Result<()> {
+    let target = state
+        .target
+        .clone()
+        .ok_or_else(|| anyhow!("begin_pending: в состоянии нет target"))?;
+    state.state = ReleaseState::Pending;
+    state.pending = Some(PendingMarker {
+        version: target,
+        since: facts.now_secs,
+    });
+    state.previous = Some(facts.running.clone());
+    state.reason.clear();
+    Ok(())
+}
+
+/// One pure transition of the update state machine —
+/// `step(состояние, событие, факты)` of DECISIONS §3. The input is not
+/// mutated: a copy is edited and returned with `updated_at = now_secs`.
+/// An event that does not apply to the current state is an `Err` naming
+/// both; so is a state that lacks `target` where the transition needs it.
+///
+/// File and process work that stage 6b wraps around the transitions it
+/// gets back (DECISIONS §3, rows 113–117):
+/// - → `Pending` (auto `Tick` or `ApplyRequested` from `Staged`): write
+///   `update-state.json` and `releases/.pending`, delete `releases/.attempt`,
+///   move `previous` to the old `current`, switch `current →
+///   releases/<target>/`, restart the unit (auto) or print the restart
+///   command when `EM_UNIT_NAME` is unset; for a manual `release apply` the
+///   operator restarts.
+/// - → `Healthy` (`HealthGate` passed): clear `pending` and `.pending`,
+///   write the state, drop the former `previous/` directory, event
+///   `recovered`.
+/// - → `RollingBack` (`HealthGate` failed): write the state, `current →
+///   previous`, restart (systemd) or exit non-zero, event `down`.
+/// - → `RolledBack` at start: on the `pending != running` path the daemon
+///   removes `.attempt`; after `RollingBack` nothing is left to do — the
+///   candidate already wrote `last_attempt` and cleared `pending`.
+pub fn update_step(
+    state: &UpdateState,
+    event: UpdateEvent,
+    facts: &StepFacts,
+) -> Result<UpdateState> {
+    let mut next = state.clone();
+    let now = facts.now_secs;
+    match event {
+        UpdateEvent::Started => match next.pending.as_ref() {
+            // I am the candidate: the health gate starts in stage 6b.
+            Some(p) if p.version == facts.running => next.state = ReleaseState::Pending,
+            Some(p) => {
+                let version = p.version.clone();
+                next.state = ReleaseState::RolledBack;
+                next.last_attempt = Some(AttemptRecord {
+                    version: version.clone(),
+                    outcome: AttemptOutcome::RolledBack,
+                    reason: "restarted on previous before health gate passed".into(),
+                    at: now,
+                });
+                next.pending = None;
+                next.reason = format!(
+                    "откат: рестарт на previous до прохождения гейта ({version})"
+                );
+                push_unique(&mut next.blocked, version);
+            }
+            None if next.state == ReleaseState::RollingBack => {
+                next.state = ReleaseState::RolledBack;
+            }
+            None => {
+                next.state = ReleaseState::Idle;
+                next.reason.clear();
+            }
+        },
+
+        UpdateEvent::Tick => match next.state {
+            ReleaseState::Idle
+            | ReleaseState::Healthy
+            | ReleaseState::RolledBack
+            | ReleaseState::Failed
+            | ReleaseState::Blocked => {
+                match evaluate_candidate(&next, facts) {
+                    Ok(None) => {
+                        if next.state == ReleaseState::Blocked {
+                            next.state = ReleaseState::Idle;
+                            next.reason.clear();
+                        }
+                    }
+                    Ok(Some(c)) => {
+                        next.state = ReleaseState::Waiting;
+                        next.target = Some(c.version.clone());
+                        if next.target_seen_at.is_none() {
+                            next.target_seen_at = Some(now);
+                        }
+                        next.reason.clear();
+                    }
+                    Err(reason) => {
+                        // `evaluate_candidate` only errs with a candidate that
+                        // is newer than `running`.
+                        let Some(v) = facts.candidate.as_ref().map(|c| c.version.clone()) else {
+                            bail!("update_step: Tick без кандидата дал Blocked");
+                        };
+                        next.state = ReleaseState::Blocked;
+                        next.target = Some(v);
+                        if next.target_seen_at.is_none() {
+                            next.target_seen_at = Some(now);
+                        }
+                        next.reason = reason;
+                    }
+                }
+            }
+            ReleaseState::Waiting => {
+                match evaluate_candidate(&next, facts) {
+                    Err(reason) => {
+                        next.state = ReleaseState::Blocked;
+                        next.reason = reason;
+                    }
+                    Ok(None) => {}
+                    Ok(Some(_)) => {
+                        if facts.wave_ready {
+                            next.state = ReleaseState::Downloading;
+                            next.reason.clear();
+                        } else if facts.wave_reason.is_empty() {
+                            next.reason = "жду волну".into();
+                        } else {
+                            next.reason = facts.wave_reason.clone();
+                        }
+                    }
+                }
+            }
+            ReleaseState::Downloading => {}
+            ReleaseState::Staged => {
+                let Some(target) = next.target.clone() else {
+                    bail!("update_step: Staged без target");
+                };
+                // Gossip brought a newer manifest — it wins over the staged one.
+                let newer = facts
+                    .candidate
+                    .as_ref()
+                    .filter(|c| c.version > target)
+                    .map(|c| c.version.clone());
+                if let Some(newer) = newer {
+                    next.state = ReleaseState::Waiting;
+                    next.target = Some(newer);
+                    if next.target_seen_at.is_none() {
+                        next.target_seen_at = Some(now);
+                    }
+                    next.reason.clear();
+                } else if !facts.rollback_available {
+                    next.state = ReleaseState::Blocked;
+                    next.reason = format!(
+                        "no previous release: нет releases/{}/ на диске",
+                        facts.running
+                    );
+                } else if facts.mode == UpdateMode::Manual {
+                    next.reason = format!("manual: примените руками — release apply {target}");
+                } else if facts.mode == UpdateMode::Staged {
+                    next.reason = format!("staged: примените руками — release apply {target}");
+                } else if !facts.wave_ready {
+                    next.reason = if facts.wave_reason.is_empty() {
+                        "жду волну".into()
+                    } else {
+                        facts.wave_reason.clone()
+                    };
+                } else if !facts.unit_name_set {
+                    next.reason =
+                        format!("нет EM_UNIT_NAME: рестарт руками — release apply {target}");
+                } else {
+                    begin_pending(&mut next, facts)?;
+                }
+            }
+            ReleaseState::Pending | ReleaseState::RollingBack => {}
+        },
+
+        UpdateEvent::DownloadFinished => {
+            ensure!(
+                next.state == ReleaseState::Downloading,
+                "update_step: DownloadFinished неприменим в состоянии {}",
+                next.state.as_str()
+            );
+            next.state = ReleaseState::Staged;
+            next.reason.clear();
+        }
+
+        UpdateEvent::DownloadFailed {
+            reason,
+            sources_left,
+            attempts_used,
+            bad_sources,
+        } => {
+            ensure!(
+                next.state == ReleaseState::Downloading,
+                "update_step: DownloadFailed неприменим в состоянии {}",
+                next.state.as_str()
+            );
+            let target = next
+                .target
+                .clone()
+                .ok_or_else(|| anyhow!("update_step: DownloadFailed без target"))?;
+            if attempts_used >= UPDATE_MAX_ATTEMPTS && bad_sources >= UPDATE_BAD_SOURCES_TO_FAIL
+            {
+                next.state = ReleaseState::Failed;
+                next.last_attempt = Some(AttemptRecord {
+                    version: target.clone(),
+                    outcome: AttemptOutcome::Failed,
+                    reason: reason.clone(),
+                    at: now,
+                });
+                push_unique(&mut next.blocked, target);
+                next.reason = format!("failed: {reason}");
+            } else if sources_left == 0 {
+                next.state = ReleaseState::Waiting;
+                next.reason = format!("нет источника: {reason}");
+            } else if attempts_used >= UPDATE_MAX_ATTEMPTS {
+                next.state = ReleaseState::Waiting;
+                next.reason = format!("попытки исчерпаны: {reason}");
+            } else {
+                next.reason = format!("источник не сошёлся: {reason}; пробую следующий");
+            }
+        }
+
+        UpdateEvent::ApplyRequested => {
+            ensure!(
+                next.state == ReleaseState::Staged,
+                "update_step: ApplyRequested неприменим в состоянии {}",
+                next.state.as_str()
+            );
+            if !facts.rollback_available {
+                next.state = ReleaseState::Blocked;
+                next.reason = format!(
+                    "no previous release: нет releases/{}/ на диске",
+                    facts.running
+                );
+            } else {
+                // The operator's call: no mode, wave or unit check.
+                begin_pending(&mut next, facts)?;
+            }
+        }
+
+        UpdateEvent::HealthGate { passed, reason } => {
+            ensure!(
+                next.state == ReleaseState::Pending,
+                "update_step: HealthGate неприменим в состоянии {}",
+                next.state.as_str()
+            );
+            let target = next
+                .target
+                .clone()
+                .ok_or_else(|| anyhow!("update_step: HealthGate без target"))?;
+            if passed {
+                let reason = if reason.is_empty() {
+                    "health gate passed".to_string()
+                } else {
+                    reason
+                };
+                next.state = ReleaseState::Healthy;
+                next.pending = None;
+                next.last_attempt = Some(AttemptRecord {
+                    version: target,
+                    outcome: AttemptOutcome::Healthy,
+                    reason,
+                    at: now,
+                });
+                next.reason.clear();
+            } else {
+                let why = format!("откат: {reason}");
+                next.state = ReleaseState::RollingBack;
+                next.last_attempt = Some(AttemptRecord {
+                    version: target.clone(),
+                    outcome: AttemptOutcome::RolledBack,
+                    reason,
+                    at: now,
+                });
+                push_unique(&mut next.blocked, target);
+                next.pending = None;
+                next.reason = why;
+            }
+        }
+
+        UpdateEvent::Unblock(v) => {
+            // Idempotent; the next `Tick` recalculates the state.
+            next.blocked.retain(|b| *b != v);
+        }
+    }
+    next.updated_at = now;
+    Ok(next)
+}
+
+/// Local soak timer of the wave gate (DECISIONS §4): starts at the first
+/// observation of a lower-wave node healthy on the target, pauses while no
+/// lower-wave node is visible in gossip, resets when a lower-wave node is
+/// visible but nobody is healthy on the target.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SoakTracker {
+    /// Seconds banked over the finished (paused) stretches.
+    observed_secs: u64,
+    /// When the running stretch started; `None` while paused or idle.
+    healthy_since: Option<u64>,
+}
+
+impl SoakTracker {
+    /// Feed one observation. `lower_wave_visible` — at least one peer of a
+    /// lower wave is in gossip; `any_healthy_on_target` — at least one of
+    /// those runs `target` with a `healthy` attempt.
+    pub fn observe(&mut self, now_secs: u64, lower_wave_visible: bool, any_healthy_on_target: bool) {
+        if any_healthy_on_target {
+            if self.healthy_since.is_none() {
+                self.healthy_since = Some(now_secs);
+            }
+        } else if lower_wave_visible {
+            // Visible, but nobody healthy: the stretch starts over.
+            self.observed_secs = 0;
+            self.healthy_since = None;
+        } else if let Some(since) = self.healthy_since.take() {
+            // Lower wave gone from gossip: bank the stretch and pause.
+            self.observed_secs += now_secs.saturating_sub(since);
+        }
+    }
+
+    /// Banked seconds plus the running stretch, if any.
+    pub fn elapsed_secs(&self, now_secs: u64) -> u64 {
+        self.observed_secs
+            + self
+                .healthy_since
+                .map_or(0, |since| now_secs.saturating_sub(since))
+    }
+}
+
+/// Inputs of [`wave_gate`] — one tick's view of the mesh. All values come
+/// from `update.toml` and gossip in stage 7–8; here they are arguments.
+#[derive(Debug, Clone)]
+pub struct WaveGateInput<'a> {
+    /// The version this node is about to install.
+    pub target: &'a semver::Version,
+    /// This node's wave (0 opens the mesh).
+    pub my_wave: u32,
+    /// This node's `blocked` list.
+    pub my_blocked: &'a [semver::Version],
+    /// The neighbours' `relstat`, reduced.
+    pub peers: &'a [PeerRelstat],
+    /// Now, unix secs.
+    pub now_secs: u64,
+    /// When the target manifest first appeared — the fallback anchor.
+    pub target_seen_at: Option<u64>,
+    /// Required healthy seconds of a lower wave (default 300).
+    pub soak_secs: u64,
+    /// Fallback: no lower-wave node visible for this long (default 1200).
+    pub fallback_secs: u64,
+}
+
+/// The wave gate's answer: go, or wait — and why (`wait_reason`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaveVerdict {
+    /// Whether this node may install now.
+    pub ready: bool,
+    /// Empty when ready; otherwise the text for `wait_reason`.
+    pub reason: String,
+}
+
+/// `running == target` and `attempt == { target, healthy }`.
+fn healthy_on_target(peer: &PeerRelstat, target: &semver::Version) -> bool {
+    peer.running == *target
+        && matches!(
+            &peer.attempt,
+            Some(NodeAttempt {
+                version,
+                outcome: AttemptOutcome::Healthy,
+            }) if version == target
+        )
+}
+
+/// Wave readiness gate — DECISIONS §4 rules in order Б → П → F → Ж. Rule Б
+/// overrides everything; wave 0 waits for nobody; П: a lower-wave node has
+/// been healthy on the target for `soak_secs` (tracked by `soak`, which is
+/// observed here on every call); F: no lower-wave node is visible at all
+/// and `fallback_secs` passed since `target_seen_at`; otherwise Ж.
+pub fn wave_gate(input: &WaveGateInput, soak: &mut SoakTracker) -> WaveVerdict {
+    let target = input.target;
+    let lower: Vec<&PeerRelstat> = input
+        .peers
+        .iter()
+        .filter(|p| p.wave < input.my_wave)
+        .collect();
+    let lower_visible = !lower.is_empty();
+    let any_healthy = lower.iter().any(|p| healthy_on_target(p, target));
+    soak.observe(input.now_secs, lower_visible, any_healthy);
+
+    let wait = |reason: String| WaveVerdict {
+        ready: false,
+        reason,
+    };
+    let go = WaveVerdict {
+        ready: true,
+        reason: String::new(),
+    };
+
+    // Б: a failed attempt anywhere, or my own deny-list.
+    let bad = input.peers.iter().find_map(|p| match &p.attempt {
+        Some(a)
+            if a.version == *target
+                && matches!(a.outcome, AttemptOutcome::Failed | AttemptOutcome::RolledBack) =>
+        {
+            Some((p, a.outcome))
+        }
+        _ => None,
+    });
+    if let Some((peer, outcome)) = bad {
+        let what = match outcome {
+            AttemptOutcome::Failed => "failed",
+            _ => "rolled-back",
+        };
+        return wait(format!("заблокировано: {what} на ноде {}", peer.node));
+    }
+    if input.my_blocked.contains(target) {
+        return wait(format!(
+            "заблокировано: {target} в локальном списке (release unblock {target})"
+        ));
+    }
+
+    // Wave 0 waits for nobody.
+    if input.my_wave == 0 {
+        return go;
+    }
+
+    // П: soak of a healthy lower wave.
+    let elapsed = soak.elapsed_secs(input.now_secs);
+    if elapsed >= input.soak_secs {
+        return go;
+    }
+
+    // F: no lower wave visible at all, and enough time since the manifest.
+    let since_seen = input
+        .target_seen_at
+        .map(|t| input.now_secs.saturating_sub(t));
+    let fallback_now = match since_seen {
+        Some(n) if !lower_visible && n >= input.fallback_secs => Some(n),
+        _ => None,
+    };
+    if let Some(n) = fallback_now {
+        return WaveVerdict {
+            ready: true,
+            reason: format!("fallback: нод младшей волны не видно, прошло {n} с"),
+        };
+    }
+
+    // Ж: wait, and say why.
+    if lower_visible {
+        let k = lower.iter().map(|p| p.wave).min().unwrap_or(0);
+        if any_healthy {
+            wait(format!(
+                "жду волну {k}: healthy {elapsed} с из {} с",
+                input.soak_secs
+            ))
+        } else {
+            wait(format!("жду волну {k}: нет здоровых на {target}"))
+        }
+    } else {
+        match since_seen {
+            Some(n) => {
+                let remaining = input.fallback_secs.saturating_sub(n);
+                wait(format!("жду: нод младшей волны не видно, fallback через {remaining} с"))
+            }
+            None => wait("жду: нод младшей волны не видно, время появления манифеста неизвестно".into()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1727,4 +2651,1357 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Stage 6a: the pure update state machine, `relstat` and the wave gate.
+/// No I/O anywhere — no tmp dirs needed.
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    use ReleaseState::*;
+
+    fn v(s: &str) -> semver::Version {
+        semver::Version::parse(s).unwrap()
+    }
+
+    /// A fully eligible manifest candidate (key, artifact, no pin).
+    fn cand(ver: &str) -> CandidateFacts {
+        CandidateFacts {
+            version: v(ver),
+            min_runner: v("0.2.0"),
+            pin: None,
+            has_key: true,
+            artifact_for_platform: true,
+        }
+    }
+
+    fn facts() -> StepFacts {
+        StepFacts {
+            running: v("0.2.0"),
+            mode: UpdateMode::Auto,
+            now_secs: 1000,
+            attempt: None,
+            candidate: None,
+            wave_ready: false,
+            wave_reason: String::new(),
+            unit_name_set: true,
+            rollback_available: true,
+        }
+    }
+
+    fn in_state(s: ReleaseState) -> UpdateState {
+        let mut st = UpdateState::new(1000);
+        st.state = s;
+        st
+    }
+
+    fn step(st: &UpdateState, event: UpdateEvent, f: &StepFacts) -> UpdateState {
+        update_step(st, event, f).unwrap()
+    }
+
+    fn failed(reason: &str, sources_left: usize, attempts_used: usize, bad_sources: usize) -> UpdateEvent {
+        UpdateEvent::DownloadFailed {
+            reason: reason.into(),
+            sources_left,
+            attempts_used,
+            bad_sources,
+        }
+    }
+
+    #[test]
+    fn update_state_json_uses_kebab_case_names_and_defaults() {
+        // Fields in schema (declaration) order — this is the wire order of `to_string`.
+        const FIELD_ORDER: [&str; 9] = [
+            "state",
+            "target",
+            "pending",
+            "previous",
+            "last_attempt",
+            "blocked",
+            "reason",
+            "target_seen_at",
+            "updated_at",
+        ];
+        let fresh = UpdateState::new(5);
+        let json = serde_json::to_value(&fresh).unwrap();
+        let keys: Vec<&str> = json.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        // `to_value` stores keys in a BTreeMap, so only the key set is checkable there.
+        let mut sorted = FIELD_ORDER;
+        sorted.sort_unstable();
+        assert_eq!(keys, sorted, "key set must match the schema fields");
+        // Real wire order: locate `"name":` in the serialized string, positions must grow.
+        let text = serde_json::to_string(&fresh).unwrap();
+        let mut last_pos: Option<usize> = None;
+        for name in FIELD_ORDER {
+            let needle = format!("\"{name}\":");
+            let pos = text
+                .find(&needle)
+                .unwrap_or_else(|| panic!("{name:?} missing in {text}"));
+            if let Some(before) = last_pos {
+                assert!(
+                    pos > before,
+                    "{name:?} at {pos} must follow the previous field at {before}: {text}"
+                );
+            }
+            last_pos = Some(pos);
+        }
+        assert_eq!(json["state"], "idle");
+        assert_eq!(json["target"], serde_json::Value::Null);
+        assert_eq!(json["pending"], serde_json::Value::Null);
+        assert_eq!(json["blocked"], serde_json::json!([]));
+        assert_eq!(json["reason"], "");
+        assert_eq!(json["updated_at"].as_u64(), Some(5));
+
+        // Unknown fields are ignored, missing ones take defaults.
+        let back: UpdateState = serde_json::from_str(r#"{"state":"rolling-back","future_field":1}"#).unwrap();
+        assert_eq!(back.state, RollingBack);
+        assert_eq!(back.target, None);
+        assert_eq!(back.pending, None);
+        assert_eq!(back.previous, None);
+        assert_eq!(back.last_attempt, None);
+        assert!(back.blocked.is_empty());
+        assert_eq!(back.reason, "");
+        assert_eq!(back.target_seen_at, None);
+        assert_eq!(back.updated_at, 0);
+
+        // Versions travel as plain strings, nulls stay nulls.
+        let full = UpdateState {
+            state: Pending,
+            target: Some(v("0.3.0")),
+            pending: Some(PendingMarker {
+                version: v("0.3.0"),
+                since: 7,
+            }),
+            previous: Some(v("0.2.0")),
+            last_attempt: Some(AttemptRecord {
+                version: v("0.2.9"),
+                outcome: AttemptOutcome::Failed,
+                reason: "sha256 mismatch".into(),
+                at: 6,
+            }),
+            blocked: vec![v("0.2.9")],
+            reason: "r".into(),
+            target_seen_at: Some(3),
+            updated_at: 8,
+        };
+        let text = serde_json::to_string(&full).unwrap();
+        assert!(text.contains(r#""target":"0.3.0""#), "{text}");
+        assert!(text.contains(r#""pending":{"version":"0.3.0","since":7}"#), "{text}");
+        assert!(text.contains(r#""blocked":["0.2.9"]"#), "{text}");
+        assert!(text.contains(r#""outcome":"failed""#), "{text}");
+        assert!(text.contains(r#""state":"pending""#), "{text}");
+        let back: UpdateState = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, full);
+
+        for s in ReleaseState::ALL {
+            let text = serde_json::to_string(&s).unwrap();
+            assert_eq!(text, format!("\"{}\"", s.as_str()));
+            let back: ReleaseState = serde_json::from_str(&text).unwrap();
+            assert_eq!(back, s);
+        }
+
+        assert_eq!(UpdateMode::default(), UpdateMode::Manual);
+        for (m, word) in [
+            (UpdateMode::Auto, "auto"),
+            (UpdateMode::Staged, "staged"),
+            (UpdateMode::Manual, "manual"),
+        ] {
+            let text = serde_json::to_string(&m).unwrap();
+            assert_eq!(text, format!("\"{word}\""));
+            let back: UpdateMode = serde_json::from_str(&text).unwrap();
+            assert_eq!(back, m);
+        }
+        let empty: UpdateState = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.state, Idle);
+        assert_eq!(empty, UpdateState::new(0));
+
+        for (o, word) in [
+            (AttemptOutcome::Healthy, "healthy"),
+            (AttemptOutcome::RolledBack, "rolled-back"),
+            (AttemptOutcome::Failed, "failed"),
+        ] {
+            let text = serde_json::to_string(&o).unwrap();
+            assert_eq!(text, format!("\"{word}\""));
+            let back: AttemptOutcome = serde_json::from_str(&text).unwrap();
+            assert_eq!(back, o);
+        }
+    }
+
+    #[test]
+    fn started_without_pending_goes_idle_and_keeps_last_attempt() {
+        let mut st = in_state(Healthy);
+        st.target = Some(v("0.3.0"));
+        st.previous = Some(v("0.2.0"));
+        st.last_attempt = Some(AttemptRecord {
+            version: v("0.3.0"),
+            outcome: AttemptOutcome::Healthy,
+            reason: "health gate passed".into(),
+            at: 900,
+        });
+        st.blocked.push(v("0.1.0"));
+        st.reason = "что-то".into();
+
+        let out = step(&st, UpdateEvent::Started, &facts());
+        assert_eq!(out.state, Idle);
+        assert_eq!(out.reason, "");
+        assert_eq!(out.last_attempt, st.last_attempt);
+        assert_eq!(out.target, Some(v("0.3.0")));
+        assert_eq!(out.previous, Some(v("0.2.0")));
+        assert_eq!(out.blocked, vec![v("0.1.0")]);
+        assert_eq!(out.pending, None);
+        assert_eq!(out.updated_at, 1000);
+        // The input is not mutated.
+        assert_eq!(st.state, Healthy);
+        assert_eq!(st.reason, "что-то");
+
+        // Same from Blocked and Failed.
+        for s in [Blocked, Failed, RolledBack] {
+            let out = step(&in_state(s), UpdateEvent::Started, &facts());
+            assert_eq!(out.state, Idle);
+            assert_eq!(out.reason, "");
+        }
+    }
+
+    #[test]
+    fn started_as_candidate_stays_pending() {
+        let mut st = in_state(Healthy);
+        st.pending = Some(PendingMarker {
+            version: v("0.3.0"),
+            since: 995,
+        });
+        st.target = Some(v("0.3.0"));
+        st.previous = Some(v("0.2.0"));
+        st.reason = "r".into();
+        let mut f = facts();
+        f.running = v("0.3.0");
+
+        let out = step(&st, UpdateEvent::Started, &f);
+        assert_eq!(out.state, Pending);
+        assert_eq!(out.pending, st.pending);
+        assert_eq!(out.target, st.target);
+        assert_eq!(out.previous, st.previous);
+        assert_eq!(out.reason, "r");
+        assert!(out.blocked.is_empty());
+        assert_eq!(out.last_attempt, None);
+    }
+
+    #[test]
+    fn started_on_previous_marks_rolled_back_and_blocks_version() {
+        let mut st = in_state(Pending);
+        st.pending = Some(PendingMarker {
+            version: v("0.3.0"),
+            since: 995,
+        });
+        st.target = Some(v("0.3.0"));
+        st.previous = Some(v("0.2.0"));
+        st.reason = "".into();
+
+        let out = step(&st, UpdateEvent::Started, &facts());
+        assert_eq!(out.state, RolledBack);
+        assert_eq!(out.pending, None);
+        let last = out.last_attempt.as_ref().unwrap();
+        assert_eq!(last.version, v("0.3.0"));
+        assert_eq!(last.outcome, AttemptOutcome::RolledBack);
+        assert_eq!(last.reason, "restarted on previous before health gate passed");
+        assert_eq!(last.at, 1000);
+        assert_eq!(out.blocked, vec![v("0.3.0")]);
+        assert!(out.reason.contains("откат"), "{}", out.reason);
+        assert!(out.reason.contains("0.3.0"), "{}", out.reason);
+        assert_eq!(out.target, Some(v("0.3.0")));
+        assert_eq!(out.previous, Some(v("0.2.0")));
+        assert_eq!(st.pending.as_ref().unwrap().version, v("0.3.0"));
+
+        // The deny-list entry is not duplicated.
+        st.blocked.push(v("0.3.0"));
+        let out = step(&st, UpdateEvent::Started, &facts());
+        assert_eq!(out.blocked, vec![v("0.3.0")]);
+    }
+
+    #[test]
+    fn started_after_rolling_back_is_rolled_back() {
+        let mut st = in_state(RollingBack);
+        st.reason = "откат: health: не отвечает 120 с".into();
+        st.target = Some(v("0.3.0"));
+        st.blocked.push(v("0.3.0"));
+
+        let out = step(&st, UpdateEvent::Started, &facts());
+        assert_eq!(out.state, RolledBack);
+        assert_eq!(out.reason, "откат: health: не отвечает 120 с");
+        assert_eq!(out.pending, None);
+        assert_eq!(out.blocked, vec![v("0.3.0")]);
+        assert_eq!(out.last_attempt, st.last_attempt);
+    }
+
+    #[test]
+    fn tick_idle_with_eligible_manifest_goes_waiting() {
+        let st = in_state(Idle);
+        let mut f = facts();
+        f.candidate = Some(cand("0.3.0"));
+
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Waiting);
+        assert_eq!(out.target, Some(v("0.3.0")));
+        assert_eq!(out.target_seen_at, Some(1000));
+        assert_eq!(out.reason, "");
+        assert_eq!(out.updated_at, 1000);
+
+        // The anchor is written once, not on every tick.
+        let mut f2 = facts();
+        f2.now_secs = 1015;
+        f2.candidate = Some(cand("0.3.0"));
+        let out2 = step(&out, UpdateEvent::Tick, &f2);
+        assert_eq!(out2.state, Waiting);
+        assert_eq!(out2.target_seen_at, Some(1000));
+        assert_eq!(out2.updated_at, 1015);
+
+        // The same from the other "resting" states; a stale reason is
+        // cleared, the attempt memory is kept.
+        for s in [Healthy, RolledBack, Failed] {
+            let mut st = in_state(s);
+            st.reason = "старая причина".into();
+            st.last_attempt = Some(AttemptRecord {
+                version: v("0.2.9"),
+                outcome: AttemptOutcome::Healthy,
+                reason: "ok".into(),
+                at: 1,
+            });
+            let out = step(&st, UpdateEvent::Tick, &f);
+            assert_eq!(out.state, Waiting, "{s:?}");
+            assert_eq!(out.target, Some(v("0.3.0")), "{s:?}");
+            assert_eq!(out.reason, "", "{s:?}");
+            assert_eq!(out.last_attempt, st.last_attempt, "{s:?}");
+        }
+
+        // Blocked whose condition lifted: an already set anchor stays.
+        let mut st = in_state(Blocked);
+        st.reason = "manual: ...".into();
+        st.target_seen_at = Some(900);
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Waiting);
+        assert_eq!(out.target_seen_at, Some(900));
+        assert_eq!(out.reason, "");
+    }
+
+    #[test]
+    fn tick_idle_blocked_reasons_in_order() {
+        let st = in_state(Idle);
+
+        // Order: the mode is the first condition, even without a key.
+        let mut f = facts();
+        let mut c = cand("0.3.0");
+        c.has_key = false;
+        f.candidate = Some(c);
+        f.mode = UpdateMode::Manual;
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Blocked);
+        assert_eq!(out.reason, "manual: режим manual — узел не обновляется сам");
+        assert_eq!(out.target, Some(v("0.3.0")));
+        assert_eq!(out.target_seen_at, Some(1000));
+        assert_eq!(out.pending, None);
+
+        let mut f = facts();
+        let mut c = cand("0.3.0");
+        c.has_key = false;
+        f.candidate = Some(c);
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Blocked);
+        assert_eq!(out.reason, "нет ключа: бинарь собран без pubkey");
+
+        // "too old" is checked before the artifact.
+        let mut f = facts();
+        let mut c = cand("0.3.0");
+        c.min_runner = v("0.3.0");
+        c.artifact_for_platform = false;
+        f.candidate = Some(c);
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Blocked);
+        assert_eq!(out.reason, "too old: нужно ≥ 0.3.0");
+
+        let mut f = facts();
+        let mut c = cand("0.3.0");
+        c.artifact_for_platform = false;
+        f.candidate = Some(c);
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Blocked);
+        assert_eq!(out.reason, "нет артефакта для платформы этой ноды");
+
+        // The deny-list is checked before the pin.
+        let mut blocked_st = in_state(Idle);
+        blocked_st.blocked.push(v("0.3.0"));
+        let mut f = facts();
+        let mut c = cand("0.3.0");
+        c.pin = Some(v("0.4.0"));
+        f.candidate = Some(c);
+        let out = step(&blocked_st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Blocked);
+        assert_eq!(
+            out.reason,
+            "заблокировано: 0.3.0 в локальном списке (release unblock 0.3.0)"
+        );
+        assert_eq!(out.blocked, vec![v("0.3.0")]);
+
+        let mut f = facts();
+        let mut c = cand("0.3.0");
+        c.pin = Some(v("0.4.0"));
+        f.candidate = Some(c);
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Blocked);
+        assert_eq!(out.reason, "pin 0.4.0: цель 0.3.0 не совпадает");
+
+        // A matching pin is fine; running == min_runner is fine too.
+        let mut f = facts();
+        let mut c = cand("0.3.0");
+        c.pin = Some(v("0.3.0"));
+        f.candidate = Some(c);
+        assert_eq!(step(&st, UpdateEvent::Tick, &f).state, Waiting);
+
+        // Not newer than running: nothing to do at all.
+        let mut f = facts();
+        f.candidate = Some(cand("0.2.0"));
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Idle);
+        assert_eq!(out.target, None);
+        assert_eq!(out.reason, "");
+        assert_eq!(out.target_seen_at, None);
+    }
+
+    #[test]
+    fn tick_waiting_wave_ready_goes_downloading_or_waits_with_reason() {
+        let mut st = in_state(Waiting);
+        st.target = Some(v("0.3.0"));
+        st.target_seen_at = Some(900);
+
+        let mut f = facts();
+        f.candidate = Some(cand("0.3.0"));
+        f.wave_ready = true;
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Downloading);
+        assert_eq!(out.reason, "");
+        assert_eq!(out.target, Some(v("0.3.0")));
+        assert_eq!(out.target_seen_at, Some(900));
+
+        let mut f = facts();
+        f.candidate = Some(cand("0.3.0"));
+        f.wave_reason = "жду волну 0: healthy 10 с из 300 с".into();
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Waiting);
+        assert_eq!(out.reason, "жду волну 0: healthy 10 с из 300 с");
+
+        // An empty wave reason gets the generic text.
+        let mut f = facts();
+        f.candidate = Some(cand("0.3.0"));
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Waiting);
+        assert_eq!(out.reason, "жду волну");
+
+        // No candidate: nothing changes.
+        let out = step(&st, UpdateEvent::Tick, &facts());
+        assert_eq!(out, st);
+
+        // Manual mode blocks right away.
+        let mut f = facts();
+        f.candidate = Some(cand("0.3.0"));
+        f.mode = UpdateMode::Manual;
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Blocked);
+        assert_eq!(out.reason, "manual: режим manual — узел не обновляется сам");
+        assert_eq!(out.target, Some(v("0.3.0")));
+    }
+
+    #[test]
+    fn download_finished_goes_staged() {
+        let mut st = in_state(Downloading);
+        st.target = Some(v("0.3.0"));
+        st.target_seen_at = Some(900);
+        st.reason = "источник не сошёлся: x; пробую следующий".into();
+
+        let out = step(&st, UpdateEvent::DownloadFinished, &facts());
+        assert_eq!(out.state, Staged);
+        assert_eq!(out.reason, "");
+        assert_eq!(out.target, Some(v("0.3.0")));
+        assert_eq!(out.target_seen_at, Some(900));
+        assert_eq!(out.pending, None);
+        assert_eq!(out.previous, None);
+        assert_eq!(st.state, Downloading);
+    }
+
+    #[test]
+    fn download_failed_tries_next_source_while_attempts_and_sources_left() {
+        let mut st = in_state(Downloading);
+        st.target = Some(v("0.3.0"));
+
+        // 1 attempt used, 1 bad source, 2 sources left: keep going.
+        let out = step(&st, failed("sha256 не сошёлся", 2, 1, 1), &facts());
+        assert_eq!(out.state, Downloading);
+        assert_eq!(out.reason, "источник не сошёлся: sha256 не сошёлся; пробую следующий");
+        assert_eq!(out.target, Some(v("0.3.0")));
+        assert_eq!(out.blocked, Vec::new());
+        assert_eq!(out.last_attempt, None);
+
+        // 2 bad sources but attempts < 3: still keep going.
+        let out = step(&st, failed("size mismatch", 1, 2, 2), &facts());
+        assert_eq!(out.state, Downloading);
+        assert!(out.reason.starts_with("источник не сошёлся"), "{}", out.reason);
+
+        // No bad source yet, 2 attempts used, 2 sources left: keep going.
+        let out = step(&st, failed("timeout", 2, 2, 0), &facts());
+        assert_eq!(out.state, Downloading);
+        assert_eq!(out.reason, "источник не сошёлся: timeout; пробую следующий");
+        assert_eq!(out.updated_at, 1000);
+    }
+
+    #[test]
+    fn download_failed_with_two_bad_sources_goes_failed() {
+        let mut st = in_state(Downloading);
+        st.target = Some(v("0.3.0"));
+        st.target_seen_at = Some(900);
+
+        let out = step(&st, failed("sha256 не сошёлся", 2, 3, 2), &facts());
+        assert_eq!(out.state, Failed);
+        assert_eq!(out.reason, "failed: sha256 не сошёлся");
+        assert_eq!(
+            out.last_attempt,
+            Some(AttemptRecord {
+                version: v("0.3.0"),
+                outcome: AttemptOutcome::Failed,
+                reason: "sha256 не сошёлся".into(),
+                at: 1000,
+            })
+        );
+        assert_eq!(out.blocked, vec![v("0.3.0")]);
+        assert_eq!(out.target, Some(v("0.3.0")));
+        assert_eq!(out.pending, None);
+
+        // Already in the deny-list: no duplicate.
+        let mut st = st.clone();
+        st.blocked.push(v("0.3.0"));
+        let out = step(&st, failed("sha256 не сошёлся", 0, 5, 3), &facts());
+        assert_eq!(out.state, Failed);
+        assert_eq!(out.blocked, vec![v("0.3.0")]);
+    }
+
+    #[test]
+    fn download_failed_without_sources_goes_waiting() {
+        let mut st = in_state(Downloading);
+        st.target = Some(v("0.3.0"));
+        st.target_seen_at = Some(900);
+
+        // No sources at all: back to waiting, not counted as an attempt.
+        let out = step(&st, failed("никто не имеет 0.3.0", 0, 0, 0), &facts());
+        assert_eq!(out.state, Waiting);
+        assert_eq!(out.reason, "нет источника: никто не имеет 0.3.0");
+        assert_eq!(out.last_attempt, None);
+        assert!(out.blocked.is_empty());
+        assert_eq!(out.target_seen_at, Some(900));
+
+        // Attempts exhausted with fewer than 2 bad sources: wait, not fail.
+        let out = step(&st, failed("timeout", 1, 3, 1), &facts());
+        assert_eq!(out.state, Waiting);
+        assert_eq!(out.reason, "попытки исчерпаны: timeout");
+        assert_eq!(out.last_attempt, None);
+        assert!(out.blocked.is_empty());
+
+        // No sources AND attempts exhausted, but < 2 bad sources: still waits.
+        let out = step(&st, failed("timeout", 0, 3, 0), &facts());
+        assert_eq!(out.state, Waiting);
+        assert_eq!(out.reason, "нет источника: timeout");
+    }
+
+    #[test]
+    fn tick_staged_auto_goes_pending_with_marker_and_previous() {
+        let mut st = in_state(Staged);
+        st.target = Some(v("0.3.0"));
+        st.previous = Some(v("0.1.0"));
+        st.target_seen_at = Some(900);
+        st.reason = "manual: примените руками — release apply 0.3.0".into();
+        let mut f = facts();
+        f.wave_ready = true;
+        // The same manifest is not "newer": the staged one is applied.
+        f.candidate = Some(cand("0.3.0"));
+
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Pending);
+        assert_eq!(
+            out.pending,
+            Some(PendingMarker {
+                version: v("0.3.0"),
+                since: 1000,
+            })
+        );
+        assert_eq!(out.previous, Some(v("0.2.0")));
+        assert_eq!(out.target, Some(v("0.3.0")));
+        assert_eq!(out.target_seen_at, Some(900));
+        assert_eq!(out.reason, "");
+        assert_eq!(out.last_attempt, None);
+        assert_eq!(st.state, Staged);
+        assert_eq!(st.pending, None);
+
+        // Without any candidate the staged version is applied just the same.
+        let mut f = facts();
+        f.wave_ready = true;
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Pending);
+        assert_eq!(out.pending.as_ref().unwrap().version, v("0.3.0"));
+
+        // Pending and RollingBack ignore ticks.
+        let out = step(&out, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Pending);
+        let mut rb = in_state(RollingBack);
+        rb.reason = "откат: x".into();
+        let out = step(&rb, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, RollingBack);
+        assert_eq!(out.reason, "откат: x");
+    }
+
+    #[test]
+    fn tick_staged_waits_in_manual_or_staged_mode_or_without_unit() {
+        let mut st = in_state(Staged);
+        st.target = Some(v("0.3.0"));
+
+        let mut f = facts();
+        f.mode = UpdateMode::Manual;
+        f.wave_ready = true;
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Staged);
+        assert_eq!(out.reason, "manual: примените руками — release apply 0.3.0");
+        assert_eq!(out.pending, None);
+
+        let mut f = facts();
+        f.mode = UpdateMode::Staged;
+        f.wave_ready = true;
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Staged);
+        assert_eq!(out.reason, "staged: примените руками — release apply 0.3.0");
+        assert_eq!(out.pending, None);
+
+        // The wave is checked before the unit: with the wave not ready the
+        // reason is the wave's, even without EM_UNIT_NAME.
+        let mut f = facts();
+        f.wave_ready = false;
+        f.wave_reason = "жду волну 0: healthy 10 с из 300 с".into();
+        f.unit_name_set = false;
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Staged);
+        assert_eq!(out.reason, "жду волну 0: healthy 10 с из 300 с");
+
+        let mut f = facts();
+        f.wave_ready = true;
+        f.unit_name_set = false;
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Staged);
+        assert_eq!(out.reason, "нет EM_UNIT_NAME: рестарт руками — release apply 0.3.0");
+        assert_eq!(out.pending, None);
+        assert_eq!(out.previous, None);
+
+        // A manual apply ignores mode, wave and unit.
+        let mut f = facts();
+        f.mode = UpdateMode::Manual;
+        let out = step(&st, UpdateEvent::ApplyRequested, &f);
+        assert_eq!(out.state, Pending);
+        assert_eq!(out.pending.as_ref().map(|p| p.version.clone()), Some(v("0.3.0")));
+        assert_eq!(out.pending.as_ref().map(|p| p.since), Some(1000));
+        assert_eq!(out.previous, Some(v("0.2.0")));
+        assert_eq!(out.reason, "");
+
+        let mut f = facts();
+        f.wave_ready = false;
+        f.unit_name_set = false;
+        let out = step(&st, UpdateEvent::ApplyRequested, &f);
+        assert_eq!(out.state, Pending);
+    }
+
+    #[test]
+    fn apply_without_rollback_target_goes_blocked_no_previous_release() {
+        let mut st = in_state(Staged);
+        st.target = Some(v("0.3.0"));
+        let mut f = facts();
+        f.wave_ready = true;
+        f.rollback_available = false;
+
+        // Auto tick.
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Blocked);
+        assert_eq!(out.reason, "no previous release: нет releases/0.2.0/ на диске");
+        assert_eq!(out.pending, None);
+        assert_eq!(out.previous, None);
+        assert_eq!(out.target, Some(v("0.3.0")));
+
+        // Manual apply too: no rollback target means no switch.
+        let out = step(&st, UpdateEvent::ApplyRequested, &f);
+        assert_eq!(out.state, Blocked);
+        assert!(out.reason.starts_with("no previous release"), "{}", out.reason);
+        assert_eq!(out.pending, None);
+
+        // And it is checked before the mode.
+        let mut f2 = facts();
+        f2.rollback_available = false;
+        f2.mode = UpdateMode::Manual;
+        let out = step(&st, UpdateEvent::Tick, &f2);
+        assert_eq!(out.state, Blocked);
+        assert!(out.reason.starts_with("no previous release"), "{}", out.reason);
+    }
+
+    #[test]
+    fn tick_staged_newer_manifest_goes_waiting_with_new_target() {
+        let mut st = in_state(Staged);
+        st.target = Some(v("0.3.0"));
+        st.target_seen_at = Some(500);
+        st.reason = "manual: примените руками — release apply 0.3.0".into();
+
+        // A newer manifest wins over any wait, manual mode included.
+        let mut f = facts();
+        f.candidate = Some(cand("0.3.1"));
+        f.mode = UpdateMode::Manual;
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Waiting);
+        assert_eq!(out.target, Some(v("0.3.1")));
+        assert_eq!(out.target_seen_at, Some(500));
+        assert_eq!(out.reason, "");
+        assert_eq!(out.pending, None);
+        assert_eq!(out.previous, None);
+
+        // No anchor yet: it is written.
+        let mut st2 = in_state(Staged);
+        st2.target = Some(v("0.3.0"));
+        let out = step(&st2, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Waiting);
+        assert_eq!(out.target_seen_at, Some(1000));
+
+        // An older or equal manifest does not displace the staged one.
+        let mut f2 = facts();
+        f2.candidate = Some(cand("0.3.0"));
+        f2.mode = UpdateMode::Manual;
+        let out = step(&st, UpdateEvent::Tick, &f2);
+        assert_eq!(out.state, Staged);
+        assert_eq!(out.target, Some(v("0.3.0")));
+    }
+
+    #[test]
+    fn health_gate_passed_goes_healthy() {
+        let mut st = in_state(Pending);
+        st.target = Some(v("0.3.0"));
+        st.pending = Some(PendingMarker {
+            version: v("0.3.0"),
+            since: 990,
+        });
+        st.previous = Some(v("0.2.0"));
+
+        let out = step(
+            &st,
+            UpdateEvent::HealthGate {
+                passed: true,
+                reason: String::new(),
+            },
+            &facts(),
+        );
+        assert_eq!(out.state, Healthy);
+        assert_eq!(out.pending, None);
+        assert_eq!(
+            out.last_attempt,
+            Some(AttemptRecord {
+                version: v("0.3.0"),
+                outcome: AttemptOutcome::Healthy,
+                reason: "health gate passed".into(),
+                at: 1000,
+            })
+        );
+        assert_eq!(out.reason, "");
+        assert!(out.blocked.is_empty());
+        assert_eq!(out.previous, Some(v("0.2.0")));
+        assert_eq!(out.target, Some(v("0.3.0")));
+        assert_eq!(st.pending.as_ref().unwrap().version, v("0.3.0"));
+
+        // The gate's own text is kept when given.
+        let out = step(
+            &st,
+            UpdateEvent::HealthGate {
+                passed: true,
+                reason: "все пункты гейта пройдены".into(),
+            },
+            &facts(),
+        );
+        assert_eq!(out.last_attempt.as_ref().unwrap().reason, "все пункты гейта пройдены");
+
+        // The outcome is what the neighbours see through relstat.
+        let rs = out.relstat(&v("0.3.0"), vec![v("0.3.0")], UpdateMode::Auto, 0);
+        assert_eq!(
+            rs.attempt,
+            Some(NodeAttempt {
+                version: v("0.3.0"),
+                outcome: AttemptOutcome::Healthy,
+            })
+        );
+        assert_eq!(rs.wait_reason, None);
+    }
+
+    #[test]
+    fn health_gate_failed_goes_rolling_back() {
+        let mut st = in_state(Pending);
+        st.target = Some(v("0.3.0"));
+        st.pending = Some(PendingMarker {
+            version: v("0.3.0"),
+            since: 990,
+        });
+        st.previous = Some(v("0.2.0"));
+
+        let out = step(
+            &st,
+            UpdateEvent::HealthGate {
+                passed: false,
+                reason: "health: не отвечает 120 с".into(),
+            },
+            &facts(),
+        );
+        assert_eq!(out.state, RollingBack);
+        assert_eq!(out.pending, None);
+        let last = out.last_attempt.as_ref().unwrap();
+        assert_eq!(last.version, v("0.3.0"));
+        assert_eq!(last.outcome, AttemptOutcome::RolledBack);
+        assert_eq!(last.reason, "health: не отвечает 120 с");
+        assert_eq!(last.at, 1000);
+        assert_eq!(out.blocked, vec![v("0.3.0")]);
+        assert_eq!(out.reason, "откат: health: не отвечает 120 с");
+        assert_eq!(out.previous, Some(v("0.2.0")));
+        assert_eq!(out.target, Some(v("0.3.0")));
+        assert_eq!(st.state, Pending);
+
+        // Then the restart lands on previous: RolledBack keeps the reason.
+        let out = step(&out, UpdateEvent::Started, &facts());
+        assert_eq!(out.state, RolledBack);
+        assert_eq!(out.reason, "откат: health: не отвечает 120 с");
+        assert_eq!(out.blocked, vec![v("0.3.0")]);
+
+        // The failed outcome is what blocks the neighbours (rule Б).
+        let rs = out.relstat(&v("0.2.0"), vec![], UpdateMode::Auto, 1);
+        assert_eq!(
+            rs.attempt,
+            Some(NodeAttempt {
+                version: v("0.3.0"),
+                outcome: AttemptOutcome::RolledBack,
+            })
+        );
+        // RolledBack is neither Waiting nor Blocked: no wait_reason.
+        assert_eq!(rs.wait_reason, None);
+    }
+
+    #[test]
+    fn tick_blocked_recalculates_to_waiting_or_idle() {
+        let mut st = in_state(Blocked);
+        st.target = Some(v("0.3.0"));
+        st.target_seen_at = Some(900);
+        st.reason = "заблокировано: 0.3.0 в локальном списке (release unblock 0.3.0)".into();
+        st.blocked.push(v("0.3.0"));
+        let mut f = facts();
+        f.candidate = Some(cand("0.3.0"));
+
+        // The condition still holds: stay Blocked with the same anchor.
+        let out = step(&st, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Blocked);
+        assert_eq!(out.reason, st.reason);
+        assert_eq!(out.target_seen_at, Some(900));
+        assert_eq!(out.blocked, vec![v("0.3.0")]);
+
+        // Unblock: the very next tick goes Waiting with a clean reason.
+        let unblocked = step(&out, UpdateEvent::Unblock(v("0.3.0")), &f);
+        assert_eq!(unblocked.state, Blocked);
+        let out = step(&unblocked, UpdateEvent::Tick, &f);
+        assert_eq!(out.state, Waiting);
+        assert_eq!(out.reason, "");
+        assert!(out.blocked.is_empty());
+        assert_eq!(out.target, Some(v("0.3.0")));
+        assert_eq!(out.target_seen_at, Some(900));
+
+        // No candidate: Idle, target and deny-list kept, reason cleared.
+        let out = step(&st, UpdateEvent::Tick, &facts());
+        assert_eq!(out.state, Idle);
+        assert_eq!(out.reason, "");
+        assert_eq!(out.target, Some(v("0.3.0")));
+        assert_eq!(out.blocked, vec![v("0.3.0")]);
+
+        // A different candidate that is blocked too: the target follows it.
+        let mut f2 = facts();
+        f2.candidate = Some(cand("0.4.0"));
+        f2.mode = UpdateMode::Manual;
+        let out = step(&st, UpdateEvent::Tick, &f2);
+        assert_eq!(out.state, Blocked);
+        assert_eq!(out.target, Some(v("0.4.0")));
+        assert!(out.reason.starts_with("manual:"), "{}", out.reason);
+        assert_eq!(out.target_seen_at, Some(900));
+    }
+
+    #[test]
+    fn unblock_removes_only_that_version() {
+        let mut st = in_state(Blocked);
+        st.blocked = vec![v("0.3.0"), v("0.3.1"), v("0.4.0")];
+        st.target = Some(v("0.3.1"));
+        st.reason = "заблокировано: 0.3.1 в локальном списке (release unblock 0.3.1)".into();
+
+        let out = step(&st, UpdateEvent::Unblock(v("0.3.1")), &facts());
+        assert_eq!(out.blocked, vec![v("0.3.0"), v("0.4.0")]);
+        assert_eq!(out.state, Blocked);
+        assert_eq!(out.reason, st.reason);
+        assert_eq!(out.target, Some(v("0.3.1")));
+        assert_eq!(out.updated_at, 1000);
+
+        // Idempotent: a version that is not listed is not an error.
+        let out = step(&out, UpdateEvent::Unblock(v("0.9.9")), &facts());
+        assert_eq!(out.blocked, vec![v("0.3.0"), v("0.4.0")]);
+
+        // Works from any state and never changes it.
+        for s in ReleaseState::ALL {
+            let mut st = in_state(s);
+            st.blocked.push(v("0.3.0"));
+            let out = step(&st, UpdateEvent::Unblock(v("0.3.0")), &facts());
+            assert!(out.blocked.is_empty(), "{s:?}");
+            assert_eq!(out.state, s, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn event_not_applicable_in_state_is_error() {
+        let gate = UpdateEvent::HealthGate {
+            passed: true,
+            reason: String::new(),
+        };
+        assert!(update_step(&in_state(Idle), UpdateEvent::DownloadFinished, &facts()).is_err());
+        assert!(update_step(&in_state(Staged), gate.clone(), &facts()).is_err());
+        assert!(update_step(&in_state(Waiting), UpdateEvent::ApplyRequested, &facts()).is_err());
+        assert!(update_step(&in_state(Waiting), failed("x", 1, 1, 0), &facts()).is_err());
+        assert!(update_step(&in_state(Downloading), gate, &facts()).is_err());
+
+        // The error names both the event and the state.
+        let err = update_step(&in_state(Idle), UpdateEvent::DownloadFinished, &facts())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("DownloadFinished"), "{err}");
+        assert!(err.contains("idle"), "{err}");
+        let err = update_step(&in_state(Waiting), UpdateEvent::ApplyRequested, &facts())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ApplyRequested") && err.contains("waiting"), "{err}");
+
+        // A state without target where it is needed is an error too.
+        assert!(update_step(&in_state(Staged), UpdateEvent::Tick, &facts()).is_err());
+        assert!(update_step(&in_state(Downloading), failed("x", 1, 1, 0), &facts()).is_err());
+        let mut pending = in_state(Pending);
+        let gate_ok = UpdateEvent::HealthGate {
+            passed: true,
+            reason: String::new(),
+        };
+        assert!(update_step(&pending, gate_ok.clone(), &facts()).is_err());
+        pending.target = Some(v("0.3.0"));
+        assert!(update_step(&pending, gate_ok, &facts()).is_ok());
+    }
+
+    /// A neighbour for the wave-gate tests.
+    fn peer(
+        node: &str,
+        wave: u32,
+        running: &str,
+        attempt: Option<(&str, AttemptOutcome)>,
+    ) -> PeerRelstat {
+        PeerRelstat {
+            node: node.into(),
+            wave,
+            running: v(running),
+            attempt: attempt.map(|(ver, outcome)| NodeAttempt {
+                version: v(ver),
+                outcome,
+            }),
+        }
+    }
+
+    /// Wave-gate input with the default soak (300) and fallback (1200).
+    fn gate<'a>(
+        target: &'a semver::Version,
+        my_wave: u32,
+        my_blocked: &'a [semver::Version],
+        peers: &'a [PeerRelstat],
+        now_secs: u64,
+        target_seen_at: Option<u64>,
+    ) -> WaveGateInput<'a> {
+        WaveGateInput {
+            target,
+            my_wave,
+            my_blocked,
+            peers,
+            now_secs,
+            target_seen_at,
+            soak_secs: 300,
+            fallback_secs: 1200,
+        }
+    }
+
+    #[test]
+    fn node_release_status_is_lenient_and_relstat_maps_state() {
+        // Only `running` is required.
+        let s: NodeReleaseStatus = serde_json::from_str(r#"{"running":"0.3.0"}"#).unwrap();
+        assert_eq!(s.running, v("0.3.0"));
+        assert!(s.have.is_empty());
+        assert_eq!(s.mode, UpdateMode::Manual);
+        assert_eq!(s.wave, 0);
+        assert_eq!(s.attempt, None);
+        assert_eq!(s.wait_reason, None);
+
+        // Without `running` it is not a relstat at all.
+        assert!(serde_json::from_str::<NodeReleaseStatus>(r#"{"wave":1}"#).is_err());
+        assert!(serde_json::from_str::<NodeReleaseStatus>(r#""legacy""#).is_err());
+
+        // Optional fields are omitted when None; unknown ones are ignored.
+        let bare = NodeReleaseStatus {
+            running: v("0.3.0"),
+            have: vec![],
+            mode: UpdateMode::Manual,
+            wave: 0,
+            attempt: None,
+            wait_reason: None,
+        };
+        let text = serde_json::to_string(&bare).unwrap();
+        assert_eq!(text, r#"{"running":"0.3.0","have":[],"mode":"manual","wave":0}"#);
+        let back: NodeReleaseStatus = serde_json::from_str(r#"{"running":"0.3.0","extra":true}"#).unwrap();
+        assert_eq!(back, bare);
+
+        let full = NodeReleaseStatus {
+            running: v("0.3.0"),
+            have: vec![v("0.3.0"), v("0.3.1")],
+            mode: UpdateMode::Staged,
+            wave: 2,
+            attempt: Some(NodeAttempt {
+                version: v("0.3.0"),
+                outcome: AttemptOutcome::RolledBack,
+            }),
+            wait_reason: Some("жду волну 1".into()),
+        };
+        let text = serde_json::to_string(&full).unwrap();
+        assert!(text.contains(r#""attempt":{"version":"0.3.0","outcome":"rolled-back"}"#), "{text}");
+        assert!(text.contains(r#""wait_reason":"жду волну 1""#), "{text}");
+        let back: NodeReleaseStatus = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, full);
+
+        // relstat(): attempt from last_attempt; wait_reason only in
+        // Waiting/Blocked and only when the reason is non-empty.
+        let running = v("0.2.0");
+        let mut st = in_state(Waiting);
+        st.reason = "жду волну 0".into();
+        st.last_attempt = Some(AttemptRecord {
+            version: v("0.3.0"),
+            outcome: AttemptOutcome::Failed,
+            reason: "sha".into(),
+            at: 1,
+        });
+        let rs = st.relstat(&running, vec![v("0.3.0")], UpdateMode::Auto, 1);
+        assert_eq!(rs.running, running);
+        assert_eq!(rs.have, vec![v("0.3.0")]);
+        assert_eq!(rs.mode, UpdateMode::Auto);
+        assert_eq!(rs.wave, 1);
+        assert_eq!(
+            rs.attempt,
+            Some(NodeAttempt {
+                version: v("0.3.0"),
+                outcome: AttemptOutcome::Failed,
+            })
+        );
+        assert_eq!(rs.wait_reason.as_deref(), Some("жду волну 0"));
+
+        let mut st = in_state(Blocked);
+        st.reason = "заблокировано: rolled-back на ноде 3".into();
+        let rs_blocked = st.relstat(&running, vec![], UpdateMode::Staged, 2);
+        assert_eq!(rs_blocked.mode, UpdateMode::Staged);
+        assert_eq!(rs_blocked.wave, 2);
+        assert_eq!(
+            rs_blocked.wait_reason.as_deref(),
+            Some("заблокировано: rolled-back на ноде 3")
+        );
+
+        for s in [Idle, Downloading, Staged, Pending, Healthy, RollingBack, RolledBack, Failed] {
+            let mut st = in_state(s);
+            st.reason = "причина".into();
+            let rs = st.relstat(&running, vec![], UpdateMode::Auto, 0);
+            assert_eq!(rs.wait_reason, None, "{s:?}");
+        }
+        let st = in_state(Waiting);
+        assert_eq!(st.relstat(&running, vec![], UpdateMode::Auto, 0).wait_reason, None);
+        assert_eq!(
+            UpdateState::new(1).relstat(&running, vec![], UpdateMode::Auto, 0).attempt,
+            None
+        );
+
+        // PeerRelstat::new is the reduced view the gate works on.
+        let p = PeerRelstat::new("node-3", &rs);
+        assert_eq!(p.node, "node-3");
+        assert_eq!(p.wave, 1);
+        assert_eq!(p.running, running);
+        assert_eq!(p.attempt, rs.attempt.clone());
+    }
+
+    #[test]
+    fn wave_zero_is_ready_unless_blocked_by_peer_attempt() {
+        let target = v("0.3.0");
+        let mut soak = SoakTracker::default();
+
+        // No peers, no anchor: wave 0 does not care.
+        let verdict = wave_gate(&gate(&target, 0, &[], &[], 1000, None), &mut soak);
+        assert!(verdict.ready);
+        assert_eq!(verdict.reason, "");
+
+        // Somebody else's healthy attempt on the target is not a block.
+        let peers = vec![peer("seed", 0, "0.3.0", Some(("0.3.0", AttemptOutcome::Healthy)))];
+        let verdict = wave_gate(&gate(&target, 0, &[], &peers, 1000, None), &mut soak);
+        assert!(verdict.ready);
+
+        // failed / rolled-back on the target blocks even wave 0.
+        for (outcome, word) in [
+            (AttemptOutcome::Failed, "failed"),
+            (AttemptOutcome::RolledBack, "rolled-back"),
+        ] {
+            let peers = vec![
+                peer("a", 0, "0.3.0", Some(("0.3.0", AttemptOutcome::Healthy))),
+                peer("node-3", 1, "0.2.0", Some(("0.3.0", outcome))),
+            ];
+            let verdict = wave_gate(&gate(&target, 0, &[], &peers, 1000, None), &mut soak);
+            assert!(!verdict.ready, "{word}");
+            assert_eq!(verdict.reason, format!("заблокировано: {word} на ноде node-3"));
+        }
+
+        // An attempt on another version does not block.
+        let peers = vec![peer("node-3", 1, "0.2.0", Some(("0.2.9", AttemptOutcome::Failed)))];
+        let verdict = wave_gate(&gate(&target, 0, &[], &peers, 1000, None), &mut soak);
+        assert!(verdict.ready, "{}", verdict.reason);
+
+        // A peer running the target without a healthy attempt blocks nobody.
+        let peers = vec![peer("node-3", 0, "0.3.0", None)];
+        let verdict = wave_gate(&gate(&target, 0, &[], &peers, 1000, None), &mut soak);
+        assert!(verdict.ready);
+    }
+
+    #[test]
+    fn wave_gate_own_blocked_list_blocks_target() {
+        let target = v("0.3.0");
+        let blocked = vec![v("0.3.0")];
+        let mut soak = SoakTracker::default();
+
+        let verdict = wave_gate(&gate(&target, 1, &blocked, &[], 1000, None), &mut soak);
+        assert!(!verdict.ready);
+        assert_eq!(
+            verdict.reason,
+            "заблокировано: 0.3.0 в локальном списке (release unblock 0.3.0)"
+        );
+
+        // Б overrides wave 0, the fallback and a healthy lower wave.
+        let verdict = wave_gate(&gate(&target, 0, &blocked, &[], 1000, Some(0)), &mut soak);
+        assert!(!verdict.ready);
+        assert!(verdict.reason.starts_with("заблокировано"), "{}", verdict.reason);
+        let verdict = wave_gate(&gate(&target, 9, &blocked, &[], 5000, Some(0)), &mut soak);
+        assert!(!verdict.ready);
+        let peers = vec![peer("seed", 0, "0.3.0", Some(("0.3.0", AttemptOutcome::Healthy)))];
+        let mut soak = SoakTracker::default();
+        let _ = wave_gate(&gate(&target, 1, &[], &peers, 0, Some(0)), &mut soak);
+        let verdict = wave_gate(&gate(&target, 1, &blocked, &peers, 1000, Some(0)), &mut soak);
+        assert!(!verdict.ready);
+        assert!(verdict.reason.starts_with("заблокировано: 0.3.0 в локальном"), "{}", verdict.reason);
+
+        // Another blocked version does not matter.
+        let other = vec![v("0.3.1")];
+        let verdict = wave_gate(&gate(&target, 1, &other, &[], 1000, None), &mut soak);
+        assert!(verdict.ready, "{}", verdict.reason);
+    }
+
+    #[test]
+    fn wave_gate_passes_after_soak_of_lower_wave_healthy() {
+        let target = v("0.3.0");
+        let peers = vec![peer("seed", 0, "0.3.0", Some(("0.3.0", AttemptOutcome::Healthy)))];
+        let mut soak = SoakTracker::default();
+
+        // The first observation starts the timer.
+        let first = wave_gate(&gate(&target, 1, &[], &peers, 0, Some(0)), &mut soak);
+        assert!(!first.ready);
+        assert_eq!(first.reason, "жду волну 0: healthy 0 с из 300 с");
+
+        // 299 s: not yet.
+        let at_299 = wave_gate(&gate(&target, 1, &[], &peers, 299, Some(0)), &mut soak);
+        assert!(!at_299.ready);
+        assert_eq!(at_299.reason, "жду волну 0: healthy 299 с из 300 с");
+
+        // 300 s: go, with an empty reason (the fallback did not do it).
+        let at_300 = wave_gate(&gate(&target, 1, &[], &peers, 300, Some(0)), &mut soak);
+        assert!(at_300.ready, "{}", at_300.reason);
+        assert_eq!(at_300.reason, "");
+
+        // With a lower wave visible the fallback never fires, even late.
+        let late = wave_gate(&gate(&target, 1, &[], &peers, 10_000, Some(0)), &mut soak);
+        assert!(late.ready);
+        assert_eq!(late.reason, "");
+    }
+
+    #[test]
+    fn soak_timer_pauses_when_node_disappears() {
+        let mut soak = SoakTracker::default();
+        assert_eq!(soak.elapsed_secs(0), 0);
+
+        // t = 0..100: a healthy lower-wave node is visible.
+        soak.observe(0, true, true);
+        assert_eq!(soak.elapsed_secs(100), 100);
+
+        // It disappears from gossip: the stretch is banked, the timer pauses.
+        soak.observe(100, false, false);
+        assert_eq!(soak.elapsed_secs(100), 100);
+        assert_eq!(soak.elapsed_secs(200), 100);
+        assert_eq!(soak.elapsed_secs(1000), 100);
+        // Pausing again while paused changes nothing.
+        soak.observe(1000, false, false);
+        assert_eq!(soak.elapsed_secs(2000), 100);
+
+        // It is back healthy: the timer resumes on top of the banked time.
+        soak.observe(1000, true, true);
+        assert_eq!(soak.elapsed_secs(1100), 200);
+        assert_eq!(soak.elapsed_secs(1200), 300);
+
+        // Through the gate: the banked stretch counts, the gap does not.
+        let target = v("0.3.0");
+        let healthy = vec![peer("seed", 0, "0.3.0", Some(("0.3.0", AttemptOutcome::Healthy)))];
+        let empty: Vec<PeerRelstat> = vec![];
+        let mut soak = SoakTracker::default();
+        let _ = wave_gate(&gate(&target, 1, &[], &healthy, 0, Some(0)), &mut soak);
+        let _ = wave_gate(&gate(&target, 1, &[], &healthy, 200, Some(0)), &mut soak);
+        // Gone at 210: the 210 s stretch is banked, the timer pauses.
+        let gone = wave_gate(&gate(&target, 1, &[], &empty, 210, Some(0)), &mut soak);
+        assert!(!gone.ready);
+        assert_eq!(gone.reason, "жду: нод младшей волны не видно, fallback через 990 с");
+        let still_gone = wave_gate(&gate(&target, 1, &[], &empty, 900, Some(0)), &mut soak);
+        assert!(!still_gone.ready);
+        assert_eq!(still_gone.reason, "жду: нод младшей волны не видно, fallback через 300 с");
+        // Back at 900: 210 banked, 90 more seconds are needed.
+        let back = wave_gate(&gate(&target, 1, &[], &healthy, 900, Some(0)), &mut soak);
+        assert!(!back.ready);
+        assert_eq!(back.reason, "жду волну 0: healthy 210 с из 300 с");
+        let almost = wave_gate(&gate(&target, 1, &[], &healthy, 989, Some(0)), &mut soak);
+        assert!(!almost.ready);
+        assert_eq!(almost.reason, "жду волну 0: healthy 299 с из 300 с");
+        let done = wave_gate(&gate(&target, 1, &[], &healthy, 990, Some(0)), &mut soak);
+        assert!(done.ready, "{}", done.reason);
+        assert_eq!(done.reason, "");
+    }
+
+    #[test]
+    fn soak_timer_resets_when_node_stops_being_healthy() {
+        let mut soak = SoakTracker::default();
+        soak.observe(0, true, true);
+        soak.observe(100, true, true);
+        assert_eq!(soak.elapsed_secs(100), 100);
+
+        // Still visible, no longer healthy on the target: everything is
+        // forgotten — the running stretch and the banked one.
+        soak.observe(100, true, false);
+        assert_eq!(soak.elapsed_secs(100), 0);
+        assert_eq!(soak.elapsed_secs(200), 0);
+        // Resetting again is harmless.
+        soak.observe(200, true, false);
+        assert_eq!(soak.elapsed_secs(300), 0);
+
+        // Healthy again: a fresh stretch from zero, and it survives a pause.
+        soak.observe(300, true, true);
+        assert_eq!(soak.elapsed_secs(350), 50);
+        soak.observe(350, false, false);
+        assert_eq!(soak.elapsed_secs(10_000), 50);
+        soak.observe(10_000, true, true);
+        assert_eq!(soak.elapsed_secs(10_050), 100);
+        // ...but not a reset.
+        soak.observe(10_050, true, false);
+        assert_eq!(soak.elapsed_secs(20_000), 0);
+
+        // A clock that jumps backwards never underflows.
+        soak.observe(5, true, true);
+        soak.observe(3, false, false);
+        assert_eq!(soak.elapsed_secs(100), 0);
+    }
+
+    #[test]
+    fn wave_gate_fallback_when_no_lower_wave_visible() {
+        let target = v("0.3.0");
+        // A same-wave peer, healthy on the target: still no lower wave.
+        let peers = vec![peer("same", 2, "0.3.0", Some(("0.3.0", AttemptOutcome::Healthy)))];
+        let mut soak = SoakTracker::default();
+
+        let at_1199 = wave_gate(&gate(&target, 2, &[], &peers, 1199, Some(0)), &mut soak);
+        assert!(!at_1199.ready);
+        assert_eq!(at_1199.reason, "жду: нод младшей волны не видно, fallback через 1 с");
+
+        let at_1200 = wave_gate(&gate(&target, 2, &[], &peers, 1200, Some(0)), &mut soak);
+        assert!(at_1200.ready, "{}", at_1200.reason);
+        assert_eq!(at_1200.reason, "fallback: нод младшей волны не видно, прошло 1200 с");
+
+        // Measured from target_seen_at, not from the epoch.
+        let later = wave_gate(&gate(&target, 2, &[], &peers, 5000, Some(4000)), &mut soak);
+        assert!(!later.ready);
+        assert_eq!(later.reason, "жду: нод младшей волны не видно, fallback через 200 с");
+
+        // No anchor: wait forever, and say so.
+        let no_anchor = wave_gate(&gate(&target, 2, &[], &peers, 10_000, None), &mut soak);
+        assert!(!no_anchor.ready);
+        assert_eq!(
+            no_anchor.reason,
+            "жду: нод младшей волны не видно, время появления манифеста неизвестно"
+        );
+
+        // An empty mesh works the same way (the default wave = 9 deadlock).
+        let empty: Vec<PeerRelstat> = vec![];
+        let verdict = wave_gate(&gate(&target, 9, &[], &empty, 1200, Some(0)), &mut soak);
+        assert!(verdict.ready, "{}", verdict.reason);
+        assert!(verdict.reason.starts_with("fallback"), "{}", verdict.reason);
+    }
+
+    #[test]
+    fn wave_gate_waits_with_reason() {
+        let target = v("0.3.0");
+        let same_wave = peer("same", 1, "0.3.0", Some(("0.3.0", AttemptOutcome::Healthy)));
+        let peers = vec![same_wave.clone()];
+        let mut soak = SoakTracker::default();
+
+        // A healthy peer of MY wave does not open the gate: no lower wave is
+        // visible, so only the fallback could.
+        let verdict = wave_gate(&gate(&target, 1, &[], &peers, 60, Some(0)), &mut soak);
+        assert!(!verdict.ready, "{}", verdict.reason);
+        assert!(verdict.reason.contains("fallback через"), "{}", verdict.reason);
+        assert_eq!(verdict.reason, "жду: нод младшей волны не видно, fallback через 1140 с");
+
+        // A lower wave is visible, but nobody there is healthy on the target.
+        let lower_running = peer("seed", 0, "0.3.0", None);
+        let lower_other = peer("old", 0, "0.2.0", None);
+        let peers = vec![same_wave.clone(), lower_running, lower_other];
+        let verdict = wave_gate(&gate(&target, 1, &[], &peers, 60, Some(0)), &mut soak);
+        assert!(!verdict.ready);
+        assert_eq!(verdict.reason, "жду волну 0: нет здоровых на 0.3.0");
+
+        // A healthy attempt on another version is not "healthy on the target".
+        let lower_other_ok = peer("old", 0, "0.2.0", Some(("0.2.0", AttemptOutcome::Healthy)));
+        let lower_running = peer("seed", 0, "0.3.0", None);
+        let peers = vec![same_wave.clone(), lower_running, lower_other_ok];
+        let verdict = wave_gate(&gate(&target, 1, &[], &peers, 60, Some(0)), &mut soak);
+        assert!(!verdict.ready);
+        assert_eq!(verdict.reason, "жду волну 0: нет здоровых на 0.3.0");
+
+        // Now one is healthy: the soak runs from this very moment.
+        let seed = peer("seed", 0, "0.3.0", Some(("0.3.0", AttemptOutcome::Healthy)));
+        let peers = vec![same_wave, seed];
+        let verdict = wave_gate(&gate(&target, 1, &[], &peers, 60, Some(0)), &mut soak);
+        assert!(!verdict.ready);
+        assert!(verdict.reason.contains("жду волну"), "{}", verdict.reason);
+        assert_eq!(verdict.reason, "жду волну 0: healthy 0 с из 300 с");
+        let verdict = wave_gate(&gate(&target, 1, &[], &peers, 120, Some(0)), &mut soak);
+        assert!(!verdict.ready);
+        assert_eq!(verdict.reason, "жду волну 0: healthy 60 с из 300 с");
+
+        // The wave named is the smallest visible one below mine.
+        let peers = vec![
+            peer("wave1", 1, "0.3.0", Some(("0.3.0", AttemptOutcome::Healthy))),
+            peer("wave0", 0, "0.3.0", Some(("0.3.0", AttemptOutcome::Healthy))),
+            peer("wave3", 3, "0.3.0", None),
+        ];
+        let mut soak = SoakTracker::default();
+        let verdict = wave_gate(&gate(&target, 2, &[], &peers, 60, Some(0)), &mut soak);
+        assert!(!verdict.ready);
+        assert_eq!(verdict.reason, "жду волну 0: healthy 0 с из 300 с");
+    }
+
+    // КОНЕЦ БЛОКА ТЕСТОВ 6a
 }
