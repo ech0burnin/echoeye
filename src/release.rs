@@ -2236,8 +2236,10 @@ pub async fn run_detached(program: &str, args: &[&str], timeout_secs: u64) -> Re
 /// `systemctl --user restart <unit>` under [`RESTART_TIMEOUT_SECS`]
 /// (DECISIONS §5: the exit code is not acted upon — the daemon already
 /// switched `current`; the error is logged and the process runs on until
-/// the next restart). Only cli.rs calls it; tests exercise
-/// [`run_detached`] on `/bin/true`, `/bin/false` and `sleep` instead.
+/// the next restart). Called by cli.rs and, through
+/// [`default_restart_runner`], by the update loop (stage 7b-2); the tests
+/// inject their own runner and exercise [`run_detached`] on `/bin/true`,
+/// `/bin/false` and `sleep` instead — no test ever runs `systemctl`.
 pub async fn restart_unit(unit: &str) -> Result<()> {
     run_detached(
         "systemctl",
@@ -2549,16 +2551,25 @@ pub struct UpdateLoopOptions {
     pub jitter_max_secs: u64,
     /// Where the neighbours' `relstat` come from.
     pub peers: PeerSource,
+    /// Where the restart unit name comes from (`EM_UNIT_NAME`). The tick
+    /// reads it from here — never from the environment — so tests stay
+    /// clean (stage 7b-2, decision (г)).
+    pub restart_env: RestartEnv,
+    /// Performs the restart of a unit; [`default_restart_runner`] in
+    /// production, a recording/failing one in tests (decision (д)).
+    pub restart: RestartRunner,
 }
 
 impl UpdateLoopOptions {
     /// Production values: [`UPDATE_TICK_SECS`], [`UPDATE_JITTER_MAX_SECS`]
-    /// and `peers`.
+    /// and `peers`; the unit name from the environment, the real restart.
     pub fn new(peers: PeerSource) -> Self {
         UpdateLoopOptions {
             tick_secs: UPDATE_TICK_SECS,
             jitter_max_secs: UPDATE_JITTER_MAX_SECS,
             peers,
+            restart_env: RestartEnv::from_env(),
+            restart: default_restart_runner(),
         }
     }
 }
@@ -2738,6 +2749,9 @@ pub struct TickOutcome {
     pub target: Option<semver::Version>,
     /// The state's `reason` after the tick.
     pub reason: String,
+    /// The restart this tick asked for (`staged` → `pending`, or the
+    /// marker repair of a `pending` state); `None` — no switch happened.
+    pub restart: Option<RestartAction>,
 }
 
 /// The update loop's memory between ticks: the wave gate's soak timer (one
@@ -2869,6 +2883,7 @@ impl UpdateLoop {
             after: next.state,
             target: next.target.clone(),
             reason: next.reason.clone(),
+            restart: None,
         }
     }
 
@@ -2879,20 +2894,24 @@ impl UpdateLoop {
             after: before,
             target: None,
             reason: reason.to_string(),
+            restart: None,
         }
     }
 
-    /// One tick, in order: the settings and the restart ability, the state
-    /// file (re-read on every tick), the facts, `Tick` — then, only on
-    /// `downloading`, the jitter check and the download round. A state
-    /// without a persist dir skips; an unreadable state file is an error
-    /// log and a skip, never a write over it.
+    /// One tick, in order: the state file (re-read on every tick), then
+    /// by state — `pending` from disk is only self-checked (the marker is
+    /// repaired when missing; no machine step, no write, decision (ж)),
+    /// `rolling-back` is left alone (decision (в)), everything else gets
+    /// the facts and `Tick`. A `Tick` ending in `pending` runs
+    /// [`effects_enter_pending`] (it saves the state itself) and the
+    /// restart at once (decisions (б)/(д)); any other change is committed,
+    /// and only `downloading` goes on to the jitter check and the
+    /// download round. A state without a persist dir skips; an unreadable
+    /// state file is an error log and a skip, never a write over it.
     pub async fn tick(&mut self) -> Result<TickOutcome> {
         let Some(dir) = self.dir() else {
             return Ok(Self::skipped(ReleaseState::Idle, "нет persist-каталога: тик пропущен"));
         };
-        let cfg = self.state.update_config();
-        let unit_name_set = RestartEnv::from_env().is_auto();
         let st = match load_update_state(&dir) {
             Ok(st) => st,
             Err(e) => {
@@ -2905,39 +2924,44 @@ impl UpdateLoop {
             }
         };
         let before = st.state;
-        // (м) `staged` belongs to stage 7b-2 (`staged` → `pending`, the
-        // effects, the restart): until then a tick over a staged node does
-        // NOTHING — no machine step (it could ask for `pending`), no
-        // second download, no write.
-        if st.state == ReleaseState::Staged {
-            return Ok(Self::outcome(before, &st));
+        match st.state {
+            ReleaseState::Pending => {
+                let restart = self.repair_pending_marker(&dir, &st)?;
+                if let Some(action) = restart.as_ref() {
+                    self.restart_after_effects(action).await;
+                }
+                return Ok(TickOutcome {
+                    before,
+                    after: st.state,
+                    target: st.target.clone(),
+                    reason: st.reason.clone(),
+                    restart,
+                });
+            }
+            ReleaseState::RollingBack => return Ok(Self::outcome(before, &st)),
+            _ => {}
         }
-        let (ann, pubkey, peers) = self.inputs();
-        let now = unix_now();
-        let running = running_version()?;
-        let candidate = release_candidate(&cfg, ann.as_ref(), pubkey.as_ref(), &running);
-        // One soak timer per target: a new target starts the count over —
-        // BEFORE the gate observes this tick.
-        let target_key = candidate
-            .as_ref()
-            .map(|c| c.version.clone())
-            .or_else(|| st.target.clone());
-        if self.soak_target != target_key {
-            self.soak = SoakTracker::default();
-            self.soak_target = target_key;
-        }
-        let facts = tick_facts(
-            &dir,
-            &cfg,
-            &st,
-            running,
-            candidate,
-            &peers,
-            now,
-            unit_name_set,
-            &mut self.soak,
-        )?;
+        let facts = self.step_facts_now(&dir, &st)?;
         let next = update_step(&st, UpdateEvent::Tick, &facts)?;
+        // (б) `staged` → `pending`: the effects save the state themselves
+        // in the crash-safe order, so there is no `commit` on this path;
+        // the restart follows at once. An effects error leaves the disk as
+        // it is — the next tick re-reads it (and repairs a `pending`
+        // state without a marker).
+        if next.state == ReleaseState::Pending {
+            let action = effects_enter_pending(&dir, &next, &self.opts.restart_env)
+                .context("update tick: enter pending")?;
+            Self::log_changed(&st, &next);
+            let outcome = TickOutcome {
+                before,
+                after: next.state,
+                target: next.target.clone(),
+                reason: next.reason.clone(),
+                restart: Some(action.clone()),
+            };
+            self.restart_after_effects(&action).await;
+            return Ok(outcome);
+        }
         Self::commit(&dir, &st, &next)?;
         if next.state != ReleaseState::Downloading {
             return Ok(Self::outcome(before, &next));
@@ -2951,6 +2975,10 @@ impl UpdateLoop {
             .target
             .clone()
             .ok_or_else(|| anyhow!("update tick: downloading without a target"))?;
+        // The round's inputs are read here (the facts builder took its own
+        // copy); the tick's clock is the facts' one.
+        let (ann, pubkey, peers) = self.inputs();
+        let now = facts.now_secs;
         let Some(ann) = ann.as_ref() else {
             bail!("update tick: downloading without a release announce");
         };
@@ -2972,6 +3000,7 @@ impl UpdateLoop {
                 after: next.state,
                 target: Some(target),
                 reason: format!("джиттер: скачивание через {} с", self.jitter_until - now),
+                restart: None,
             });
         }
         // (ж) The sources of this round: everyone else minus the bad ones.
@@ -3100,21 +3129,365 @@ impl UpdateLoop {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Stage 7b-2: `staged` → `pending` in the loop — the effects, the restart
+// through an injected runner, and the command channel (`apply` / `unblock`)
+// with its answer. The loop task serves commands between ticks: a command
+// runs at once, neither waits for a tick nor starts one; the tick keeps its
+// schedule (decision (з)).
+// ---------------------------------------------------------------------------
+
+/// What the routes (stage 9) tell the loop to do; each is answered with a
+/// [`CommandOutcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCommand {
+    /// `release apply <v>`: a `staged` release is applied now —
+    /// `UpdateEvent::ApplyRequested`, then the effects and the restart.
+    Apply(semver::Version),
+    /// `release unblock <v>`: the version leaves the local deny-list —
+    /// `UpdateEvent::Unblock` (idempotent).
+    Unblock(semver::Version),
+}
+
+/// The loop's answer to an [`UpdateCommand`]: the state after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutcome {
+    /// The state after the command.
+    pub state: ReleaseState,
+    /// The version being worked on, if any.
+    pub target: Option<semver::Version>,
+    /// The state's `reason`.
+    pub reason: String,
+    /// The local deny-list after the command.
+    pub blocked: Vec<semver::Version>,
+    /// Set only when `current` was switched and the node cannot restart
+    /// itself (no `EM_UNIT_NAME`): the restart command for the operator.
+    pub restart_cmd: Option<String>,
+}
+
+/// Performs the restart of a unit, by name. Production is
+/// [`default_restart_runner`]; the tests inject a recording or a failing
+/// one, so no test ever runs `systemctl`.
+pub type RestartRunner = std::sync::Arc<dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> + Send + Sync>;
+
+/// The production runner: `systemctl --user restart <unit>` through
+/// [`restart_unit`].
+pub fn default_restart_runner() -> RestartRunner {
+    let run = move |unit: String| -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+        Box::pin(async move { restart_unit(&unit).await })
+    };
+    std::sync::Arc::new(run)
+}
+
+/// The handle the routes hold (through `NodeState::update_commands`, the
+/// `update_config` pattern of stage 7a): the sending end of the loop's
+/// command channel. Every call waits for the loop's answer; with no loop
+/// listening ([`UpdateCommands::closed`], or a task that is gone) it is
+/// an `Err`.
+#[derive(Clone)]
+pub struct UpdateCommands {
+    tx: tokio::sync::mpsc::Sender<(UpdateCommand, tokio::sync::oneshot::Sender<Result<CommandOutcome>>)>,
+}
+
+impl UpdateCommands {
+    /// A handle to nobody: the receiver is dropped at once, so every
+    /// call answers `Err` («update loop is not running»).
+    pub fn closed() -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        UpdateCommands { tx }
+    }
+
+    /// One command, one answer: a failed send means no loop is listening,
+    /// a failed receive means the loop dropped the command (the task
+    /// ended before answering).
+    async fn send(&self, cmd: UpdateCommand) -> Result<CommandOutcome> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        self.tx
+            .send((cmd, reply))
+            .await
+            .map_err(|_| anyhow!("update loop is not running"))?;
+        answer
+            .await
+            .map_err(|_| anyhow!("update loop dropped the command"))?
+    }
+
+    /// `release apply <v>` — [`UpdateCommand::Apply`].
+    pub async fn apply(&self, version: semver::Version) -> Result<CommandOutcome> {
+        self.send(UpdateCommand::Apply(version)).await
+    }
+
+    /// `release unblock <v>` — [`UpdateCommand::Unblock`].
+    pub async fn unblock(&self, version: semver::Version) -> Result<CommandOutcome> {
+        self.send(UpdateCommand::Unblock(version)).await
+    }
+}
+
+/// What to do with a restart action right now (decision (д)):
+/// `Requested` gives the unit for the runner; `Manual` only logs the
+/// operator's command and gives `None`.
+fn pending_unit(action: &RestartAction) -> Option<String> {
+    match action {
+        RestartAction::Requested { unit } => Some(unit.clone()),
+        RestartAction::Manual { command } => {
+            tracing::warn!(
+                command = %command,
+                "update loop: рестарт руками — current переключён, ноду перезапускает оператор"
+            );
+            None
+        }
+    }
+}
+
+/// The answer to a command that ended in `next`; `restart_cmd` is the
+/// operator's command when `action` is `Manual`.
+fn command_outcome(next: &UpdateState, action: Option<RestartAction>) -> CommandOutcome {
+    CommandOutcome {
+        state: next.state,
+        target: next.target.clone(),
+        reason: next.reason.clone(),
+        blocked: next.blocked.clone(),
+        restart_cmd: if let Some(RestartAction::Manual { command }) = action {
+            Some(command)
+        } else {
+            None
+        },
+    }
+}
+
+impl UpdateLoop {
+    /// The facts as of right now: the tick's inputs (announce, key,
+    /// peers), the clock, the running version, the candidate, the soak
+    /// reset on a target change and [`tick_facts`]. The commands build
+    /// their facts the same way. `unit_name_set` comes from the options
+    /// (decision (г)), never from the environment.
+    fn step_facts_now(&mut self, dir: &Path, st: &UpdateState) -> Result<StepFacts> {
+        let (ann, pubkey, peers) = self.inputs();
+        let cfg = self.state.update_config();
+        let running = running_version()?;
+        let candidate = release_candidate(&cfg, ann.as_ref(), pubkey.as_ref(), &running);
+        // One soak timer per target: a new target starts the count over —
+        // BEFORE the gate observes this tick.
+        let target_key = candidate
+            .as_ref()
+            .map(|c| c.version.clone())
+            .or_else(|| st.target.clone());
+        if self.soak_target != target_key {
+            self.soak = SoakTracker::default();
+            self.soak_target = target_key;
+        }
+        tick_facts(
+            dir,
+            &cfg,
+            st,
+            running,
+            candidate,
+            &peers,
+            unix_now(),
+            self.opts.restart_env.is_auto(),
+            &mut self.soak,
+        )
+    }
+
+    /// The transition log of `commit` for the paths that save the state
+    /// through the effects (decision (б)): `info`, from → to, target.
+    fn log_changed(prev: &UpdateState, next: &UpdateState) {
+        if prev.state == next.state {
+            return;
+        }
+        tracing::info!(
+            from = prev.state.as_str(),
+            to = next.state.as_str(),
+            target = ?next.target,
+            reason = %next.reason,
+            "update: state changed"
+        );
+    }
+
+    /// Decision (ж): the state file says `pending`, so `releases/.pending`
+    /// must be there — unless THIS process is the candidate (the gate runs
+    /// here). A missing marker is the window between writing the state and
+    /// the marker (a crash or a disk error): the idempotent effects run
+    /// again and the restart is asked for once more. A marker that cannot
+    /// be read is an error log and a skipped tick (`Ok(None)`, nothing
+    /// written); an effects error is `Err`, nothing rolled back.
+    fn repair_pending_marker(
+        &self,
+        dir: &Path,
+        st: &UpdateState,
+    ) -> Result<Option<RestartAction>> {
+        let gate_here = match st.pending.as_ref() {
+            None => true,
+            Some(p) => p.version == running_version()?,
+        };
+        if gate_here {
+            return Ok(None);
+        }
+        match read_pending_marker(dir) {
+            Ok(Some(_)) => Ok(None),
+            Ok(None) => {
+                tracing::warn!(
+                    target = ?st.target,
+                    "update tick: pending без маркера .pending — восстанавливаю маркер"
+                );
+                let action = effects_enter_pending(dir, st, &self.opts.restart_env)
+                    .context("update tick: восстановление маркера")?;
+                Ok(Some(action))
+            }
+            Err(e) => {
+                tracing::error!(
+                    error = %format!("{e:#}"),
+                    file = %pending_marker_path(dir).display(),
+                    "update tick: releases/.pending unreadable, tick skipped"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// Run the restart an effects call asked for (decision (д)): `Manual`
+    /// is only logged, `Requested` goes through the runner.
+    async fn restart_after_effects(&mut self, action: &RestartAction) {
+        if let Some(unit) = pending_unit(action) {
+            self.run_restart(unit).await;
+        }
+    }
+
+    /// Restart `unit` through the injected runner. A failed runner is an
+    /// error log and nothing more: the node goes on with the marker
+    /// written, any later restart launches the candidate; no retry on the
+    /// next ticks, no exit (DECISIONS §10).
+    pub async fn run_restart(&mut self, unit: String) {
+        let run = (self.opts.restart)(unit.clone());
+        match run.await {
+            Ok(()) => {
+                tracing::info!(unit = %unit, "update loop: unit restart requested");
+            }
+            Err(e) => {
+                tracing::error!(
+                    error = %format!("{e:#}"),
+                    unit = %unit,
+                    "update loop: рестарт не удался — работаю дальше с маркером"
+                );
+            }
+        }
+    }
+
+    /// Decisions (и)/(к). The state file is read anew; what is refused is
+    /// refused BEFORE anything is touched: no persist dir, an unreadable
+    /// file, `apply` outside `staged` or for a version that is not the
+    /// staged one. `apply` then runs `ApplyRequested` with the facts the
+    /// tick would build — the operator's call, so no mode, wave or unit
+    /// check — and on `pending` the effects (they save the state
+    /// themselves) plus the restart; `blocked` (no `previous`) is
+    /// committed and answered. `unblock` runs the idempotent `Unblock` and
+    /// commits. The second element is the unit to restart AFTER the reply
+    /// went out.
+    fn run_command(&mut self, cmd: UpdateCommand) -> Result<(CommandOutcome, Option<String>)> {
+        let dir = self
+            .dir()
+            .ok_or_else(|| anyhow!("нет persist-каталога: release-команда не выполнена"))?;
+        let st = load_update_state(&dir)
+            .with_context(|| format!("load {}", update_state_path(&dir).display()))?;
+        match cmd {
+            UpdateCommand::Apply(v) => {
+                ensure!(
+                    st.state == ReleaseState::Staged,
+                    "release apply {v}: нода в состоянии {}, нужен staged",
+                    st.state.as_str()
+                );
+                match st.target.as_ref() {
+                    Some(staged) if *staged == v => {}
+                    Some(staged) => {
+                        bail!("release apply {v}: подготовлена версия {staged}, применяйте её")
+                    }
+                    None => bail!("release apply {v}: в состоянии staged нет цели"),
+                }
+                let facts = self.step_facts_now(&dir, &st)?;
+                let next = update_step(&st, UpdateEvent::ApplyRequested, &facts)
+                    .context("release apply: update_step")?;
+                if next.state != ReleaseState::Pending {
+                    Self::commit(&dir, &st, &next)?;
+                    return Ok((command_outcome(&next, None), None));
+                }
+                let action = match effects_enter_pending(&dir, &next, &self.opts.restart_env) {
+                    Ok(action) => action,
+                    Err(e) => {
+                        tracing::error!(
+                            error = %format!("{e:#}"),
+                            target = %v,
+                            "release apply: эффекты входа в pending не выполнены"
+                        );
+                        return Err(e.context(format!("release apply {v}: enter pending")));
+                    }
+                };
+                Self::log_changed(&st, &next);
+                let unit = pending_unit(&action);
+                Ok((command_outcome(&next, Some(action)), unit))
+            }
+            UpdateCommand::Unblock(v) => {
+                let facts = self.step_facts_now(&dir, &st)?;
+                let next = update_step(&st, UpdateEvent::Unblock(v), &facts)
+                    .context("release unblock: update_step")?;
+                Self::commit(&dir, &st, &next)?;
+                Ok((command_outcome(&next, None), None))
+            }
+        }
+    }
+
+    /// Run `cmd` now — not on the next tick and without starting one
+    /// (decision (з)); the answer, and the unit to restart after it.
+    pub fn command(&mut self, cmd: UpdateCommand) -> (Result<CommandOutcome>, Option<String>) {
+        match self.run_command(cmd) {
+            Ok((outcome, unit)) => (Ok(outcome), unit),
+            Err(e) => (Err(e), None),
+        }
+    }
+}
+
 /// The update loop as a daemon task: the first tick comes after ONE period
 /// (not at once — the start has just written the state, the loop reads it
-/// fresh), then every `tick_secs`. A failed tick is an error log, never the
-/// end of the task; between ticks the task holds nothing.
+/// fresh), then every `tick_secs`. Between ticks the task serves the
+/// command channel (stage 7b-2): a command runs at once, answers through
+/// its one-shot reply and only THEN restarts the unit (systemd would kill
+/// this process before the reply goes out otherwise); it neither waits
+/// for a tick nor starts one, and the tick timer is not moved by it. The
+/// sending end is published in `NodeState::update_commands` before the
+/// task is spawned. A failed tick is an error log, never the end of the
+/// task; between ticks the task holds nothing.
 pub fn spawn_update_loop(
     state: std::sync::Arc<crate::transport::NodeState>,
     opts: UpdateLoopOptions,
 ) -> tokio::task::JoinHandle<()> {
     let period = std::time::Duration::from_secs(opts.tick_secs.max(1));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<
+        (UpdateCommand, tokio::sync::oneshot::Sender<Result<CommandOutcome>>),
+    >(16);
+    state.set_update_commands(UpdateCommands { tx });
     tokio::spawn(async move {
         let mut update = UpdateLoop::new(state, opts);
+        let timer = tokio::time::sleep(period);
+        tokio::pin!(timer);
         loop {
-            tokio::time::sleep(period).await;
-            if let Err(e) = update.tick().await {
-                tracing::error!(error = %format!("{e:#}"), "update loop: tick failed");
+            tokio::select! {
+                _ = &mut timer => {
+                    timer
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + period);
+                    if let Err(e) = update.tick().await {
+                        tracing::error!(error = %format!("{e:#}"), "update loop: tick failed");
+                    }
+                }
+                cmd = rx.recv() => {
+                    let Some((cmd, reply)) = cmd else {
+                        break;
+                    };
+                    let (result, restart) = update.command(cmd);
+                    let _ = reply.send(result);
+                    if let Some(unit) = restart {
+                        update.run_restart(unit).await;
+                    }
+                }
             }
         }
     })
@@ -7304,6 +7677,8 @@ mod loop_tests {
             tick_secs: 15,
             jitter_max_secs: 0,
             peers: no_peers(),
+            restart_env: RestartEnv::default(),
+            restart: default_restart_runner(),
         };
         (dir, state, opts)
     }
@@ -7335,6 +7710,97 @@ mod loop_tests {
         for d in dirs {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    // ---------- stage 7b-2: staged → pending, the restart runner, commands ----------
+
+    /// A restart runner that records the unit names it is asked to restart
+    /// and always succeeds; the calls are read through the shared vector.
+    fn recording_runner() -> (RestartRunner, Arc<std::sync::Mutex<Vec<String>>>) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = calls.clone();
+        let run = move |unit: String| -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+            sink.lock().unwrap().push(unit);
+            Box::pin(async { Ok(()) })
+        };
+        (Arc::new(run), calls)
+    }
+
+    /// The same, but every call fails — «рестарт не удался».
+    fn failing_runner() -> (RestartRunner, Arc<std::sync::Mutex<Vec<String>>>) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = calls.clone();
+        let run = move |unit: String| -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+            sink.lock().unwrap().push(unit.clone());
+            Box::pin(async move { Err(anyhow!("restart failed (test): {unit}")) })
+        };
+        (Arc::new(run), calls)
+    }
+
+    /// Waits (≤ 3 s) until the recording runner saw `n` calls — the loop
+    /// task restarts only AFTER it has answered, so the call may lag the
+    /// answer by a few scheduler turns. Returns the calls seen by then.
+    async fn restart_calls(calls: &Arc<std::sync::Mutex<Vec<String>>>, n: usize) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let seen = calls.lock().unwrap().clone();
+            if seen.len() >= n || Instant::now() >= deadline {
+                return seen;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// `releases/0.2.0/echoeye` (any bytes) with `current` AND `previous`
+    /// → 0.2.0 — the links as [`switch_current`] leaves them after one
+    /// install, in the form [`linked_version`] reads (the version name).
+    /// This is what makes `rollback_available` true for the facts.
+    fn install_running(dir: &Path) {
+        let file = dir.join(RELEASES_DIRNAME).join("0.2.0").join(RELEASE_BIN_DEFAULT);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"binary").unwrap();
+        let releases = dir.join(RELEASES_DIRNAME);
+        replace_symlink(&releases, RELEASE_CURRENT_LINK, "0.2.0").unwrap();
+        replace_symlink(&releases, RELEASE_PREVIOUS_LINK, "0.2.0").unwrap();
+    }
+
+    /// The «already staged» stand: the running release with both links,
+    /// `releases/0.3.0/echoeye` (any bytes — nothing is verified here),
+    /// the state file `staged` on 0.3.0; the announce, the key and the
+    /// `auto` / wave 0 settings as in [`updater`], no sources. Options: no
+    /// jitter, the unit name from `unit`, the restart through `restart`.
+    async fn staged_updater(
+        tag: &str,
+        key: &SigningKey,
+        unit: Option<&str>,
+        restart: RestartRunner,
+    ) -> (PathBuf, Arc<NodeState>, UpdateLoopOptions) {
+        let body = good_body();
+        let ann = signed_for(&body, key);
+        let (dir, state, mut opts) = updater(tag, &ann, key, auto_config(), &[]).await;
+        install_running(&dir);
+        let candidate = dir.join(RELEASES_DIRNAME).join(TARGET).join(RELEASE_BIN_DEFAULT);
+        std::fs::create_dir_all(candidate.parent().unwrap()).unwrap();
+        std::fs::write(&candidate, b"binary").unwrap();
+        saved_state(&dir, ReleaseState::Staged);
+        opts.restart_env = RestartEnv::from_opt(unit.map(str::to_string));
+        opts.restart = restart;
+        (dir, state, opts)
+    }
+
+    /// A `pending` state on 0.3.0 (previous 0.2.0), as `begin_pending`
+    /// would write it — without the `.pending` marker.
+    fn pending_state_file(dir: &Path) {
+        let mut st = UpdateState::new(1000);
+        st.state = ReleaseState::Pending;
+        st.target = Some(v(TARGET));
+        st.target_seen_at = Some(1000);
+        st.pending = Some(PendingMarker {
+            version: v(TARGET),
+            since: 1000,
+        });
+        st.previous = Some(v("0.2.0"));
+        save_update_state(dir, &st).unwrap();
     }
 
     /// 5. The whole chain: idle → (tick) waiting → (tick) downloading → the
@@ -7527,9 +7993,13 @@ mod loop_tests {
     }
 
     /// 10. `auto` without `EM_UNIT_NAME`: downloaded and verified —
-    /// `staged`, never `pending`; a tick over the staged node changes
-    /// nothing. `tick` reads the real environment; the test does not touch
-    /// it — 7b-1 never leaves `staged` either way.
+    /// `staged`, never `pending`. The third tick runs the machine over
+    /// the staged node (7b-2): it stays `staged` with the «нет EM_UNIT_NAME»
+    /// hint and WRITES the file (the reason is new), but nothing is
+    /// applied — no pending, no marker, `current` still 0.2.0, no second
+    /// download. The stand gets `current`/`previous` → 0.2.0 so that a
+    /// rollback target exists: without it the machine goes `blocked`
+    /// («no previous release») BEFORE it looks at the unit name.
     #[tokio::test]
     async fn loop_tick_auto_without_unit_name_stages_only() {
         let key = test_key();
@@ -7537,6 +8007,7 @@ mod loop_tests {
         let ann = signed_for(&body, &key);
         let src = source("nounit", 2, &body).await;
         let (dir, state, opts) = updater("nounit", &ann, &key, auto_config(), &addrs(&[&src])).await;
+        install_running(&dir);
         let mut update = UpdateLoop::new(state, opts);
         update.tick().await.unwrap();
         let out = update.tick().await.unwrap();
@@ -7551,40 +8022,36 @@ mod loop_tests {
         assert_eq!(on_disk.state, ReleaseState::Staged);
         assert_ne!(on_disk.state, ReleaseState::Pending);
         assert!(on_disk.pending.is_none());
+        let bytes_before = std::fs::read(update_state_path(&dir)).unwrap();
 
         let again = update.tick().await.unwrap();
-        assert_eq!((again.before, again.after), (ReleaseState::Staged, ReleaseState::Staged));
-        assert_eq!(load_update_state(&dir).unwrap(), on_disk, "untouched");
-        assert!(
-            !dir.join(RELEASES_DIRNAME).join(RELEASE_CURRENT_LINK).exists(),
-            "current is not switched"
+        assert_eq!(
+            (again.before, again.after),
+            (ReleaseState::Staged, ReleaseState::Staged),
+            "{}",
+            again.reason
         );
+        assert!(again.reason.starts_with("нет EM_UNIT_NAME"), "{}", again.reason);
+        assert!(again.restart.is_none());
+        let after = load_update_state(&dir).unwrap();
+        assert_eq!(after.state, ReleaseState::Staged);
+        assert!(after.pending.is_none(), "not pending");
+        assert!(read_pending_marker(&dir).unwrap().is_none(), "no marker");
+        assert!(
+            std::fs::read(update_state_path(&dir)).unwrap() != bytes_before,
+            "the hint is written to the file"
+        );
+        assert_eq!(current_version(&dir).unwrap(), Some(v("0.2.0")), "current is not switched");
         assert_eq!(hits(&src), 1, "no second download");
         cleanup(&[&dir, &src.dir]);
     }
 
-    /// 11. A state file that already says `staged`: the tick leaves it
-    /// byte-for-byte and makes no request.
-    #[tokio::test]
-    async fn loop_tick_leaves_existing_staged_untouched() {
-        let key = test_key();
-        let body = good_body();
-        let ann = signed_for(&body, &key);
-        let src = source("staged-idle", 2, &body).await;
-        let (dir, state, opts) = updater("staged-idle", &ann, &key, auto_config(), &addrs(&[&src])).await;
-        saved_state(&dir, ReleaseState::Staged);
-        let file = update_state_path(&dir);
-        let before = std::fs::read(&file).unwrap();
-        let mut update = UpdateLoop::new(state, opts);
-
-        let out = update.tick().await.unwrap();
-        assert_eq!((out.before, out.after), (ReleaseState::Staged, ReleaseState::Staged));
-        let after = std::fs::read(&file).unwrap();
-        assert_eq!(before, after, "update-state.json is byte-for-byte the same");
-        assert_eq!(hits(&src), 0, "no request was made");
-        assert!(!dir.join(RELEASES_DIRNAME).exists(), "no second download");
-        cleanup(&[&dir, &src.dir]);
-    }
+    // 11. (7b-2) The former `loop_tick_leaves_existing_staged_untouched`
+    // pinned the old «a tick skips `staged`» rule and was removed: the
+    // tick now runs the machine over `staged` — see
+    // `loop_tick_staged_without_previous_link_blocks`,
+    // `loop_tick_staged_mode_stays_staged` and
+    // `loop_tick_auto_without_unit_name_stays_staged_with_hint`.
 
     /// 12. After ticks that changed the state: no `update-state.json.tmp`
     /// in the dir, and the file reads back with `load_update_state`.
@@ -7649,5 +8116,383 @@ mod loop_tests {
         assert_eq!(std::fs::read(staged_file(&dir)).unwrap(), body);
         assert_eq!(hits(&src), 1, "one request");
         cleanup(&[&dir, &src.dir]);
+    }
+
+    // ---------- 14–19: staged → pending on a tick (7b-2) ----------
+
+    /// 14. `staged` + `auto` + a unit name: one tick applies — the file
+    /// says `pending` (0.3.0, previous 0.2.0), the `.pending` marker is
+    /// written, `.attempt` is gone, `current` → 0.3.0, `previous` → 0.2.0;
+    /// the runner is asked exactly once, with the unit name.
+    #[tokio::test]
+    async fn loop_tick_auto_applies_staged_switches_current_and_restarts() {
+        let key = test_key();
+        let (runner, calls) = recording_runner();
+        let (dir, state, opts) =
+            staged_updater("apply", &key, Some("echoeye.service"), runner).await;
+        std::fs::write(attempt_marker_path(&dir), b"1\n").unwrap();
+        let mut update = UpdateLoop::new(state, opts);
+
+        let out = update.tick().await.unwrap();
+        assert_eq!(
+            (out.before, out.after),
+            (ReleaseState::Staged, ReleaseState::Pending),
+            "{}",
+            out.reason
+        );
+        assert_eq!(
+            out.restart,
+            Some(RestartAction::Requested {
+                unit: "echoeye.service".into()
+            })
+        );
+        let on_disk = load_update_state(&dir).unwrap();
+        assert_eq!(on_disk.state, ReleaseState::Pending);
+        assert_eq!(on_disk.pending.as_ref().map(|p| p.version.clone()), Some(v(TARGET)));
+        assert_eq!(on_disk.previous, Some(v("0.2.0")));
+        assert_eq!(read_pending_marker(&dir).unwrap(), Some(v(TARGET)));
+        assert!(!attempt_marker_path(&dir).exists(), ".attempt is cleared");
+        assert_eq!(current_version(&dir).unwrap(), Some(v(TARGET)));
+        assert_eq!(previous_version(&dir).unwrap(), Some(v("0.2.0")));
+        assert_eq!(*calls.lock().unwrap(), vec!["echoeye.service".to_string()]);
+        cleanup(&[&dir]);
+    }
+
+    /// 15. Mode `staged` (a unit name is set): the machine keeps `staged`
+    /// with its hint, nothing is switched, the runner is not asked.
+    #[tokio::test]
+    async fn loop_tick_staged_mode_stays_staged() {
+        let key = test_key();
+        let (runner, calls) = recording_runner();
+        let (dir, state, opts) =
+            staged_updater("mode-staged", &key, Some("echoeye.service"), runner).await;
+        state.set_update_config(UpdateConfig {
+            mode: UpdateMode::Staged,
+            wave: 0,
+            ..UpdateConfig::default()
+        });
+        let mut update = UpdateLoop::new(state, opts);
+
+        let out = update.tick().await.unwrap();
+        assert_eq!(
+            (out.before, out.after),
+            (ReleaseState::Staged, ReleaseState::Staged),
+            "{}",
+            out.reason
+        );
+        assert!(out.reason.starts_with("staged:"), "{}", out.reason);
+        assert!(out.restart.is_none());
+        assert_eq!(load_update_state(&dir).unwrap().state, ReleaseState::Staged);
+        assert!(read_pending_marker(&dir).unwrap().is_none(), "no marker");
+        assert_eq!(current_version(&dir).unwrap(), Some(v("0.2.0")));
+        assert!(calls.lock().unwrap().is_empty(), "the runner is not asked");
+        cleanup(&[&dir]);
+    }
+
+    /// 16. `auto` without a unit name (DECISIONS §10): stays `staged` with
+    /// the «нет EM_UNIT_NAME» hint, nothing is switched, the runner is not
+    /// asked.
+    #[tokio::test]
+    async fn loop_tick_auto_without_unit_name_stays_staged_with_hint() {
+        let key = test_key();
+        let (runner, calls) = recording_runner();
+        let (dir, state, opts) = staged_updater("no-unit", &key, None, runner).await;
+        let mut update = UpdateLoop::new(state, opts);
+
+        let out = update.tick().await.unwrap();
+        assert_eq!(
+            (out.before, out.after),
+            (ReleaseState::Staged, ReleaseState::Staged),
+            "{}",
+            out.reason
+        );
+        assert!(out.reason.starts_with("нет EM_UNIT_NAME"), "{}", out.reason);
+        assert!(out.restart.is_none());
+        assert_eq!(load_update_state(&dir).unwrap().state, ReleaseState::Staged);
+        assert!(read_pending_marker(&dir).unwrap().is_none(), "no marker");
+        assert_eq!(current_version(&dir).unwrap(), Some(v("0.2.0")));
+        assert!(calls.lock().unwrap().is_empty(), "the runner is not asked");
+        cleanup(&[&dir]);
+    }
+
+    /// 17. No `previous` link — nothing to roll back to: the tick goes
+    /// `blocked` with the reason, nothing is switched, the runner is not
+    /// asked.
+    #[tokio::test]
+    async fn loop_tick_staged_without_previous_link_blocks() {
+        let key = test_key();
+        let (runner, calls) = recording_runner();
+        let (dir, state, opts) =
+            staged_updater("no-previous", &key, Some("echoeye.service"), runner).await;
+        std::fs::remove_file(dir.join(RELEASES_DIRNAME).join(RELEASE_PREVIOUS_LINK)).unwrap();
+        let mut update = UpdateLoop::new(state, opts);
+
+        let out = update.tick().await.unwrap();
+        assert_eq!(
+            (out.before, out.after),
+            (ReleaseState::Staged, ReleaseState::Blocked),
+            "{}",
+            out.reason
+        );
+        assert!(out.reason.starts_with("no previous release"), "{}", out.reason);
+        assert!(out.restart.is_none());
+        let on_disk = load_update_state(&dir).unwrap();
+        assert_eq!(on_disk.state, ReleaseState::Blocked);
+        assert!(on_disk.pending.is_none());
+        assert!(read_pending_marker(&dir).unwrap().is_none(), "no marker");
+        assert_eq!(current_version(&dir).unwrap(), Some(v("0.2.0")));
+        assert!(calls.lock().unwrap().is_empty(), "the runner is not asked");
+        cleanup(&[&dir]);
+    }
+
+    /// 18. The state file says `pending` (0.3.0) but `releases/.pending` is
+    /// missing — the window between the two writes: the tick repairs the
+    /// marker and `current`, asks for the restart once; the next tick
+    /// changes nothing and rewrites nothing.
+    #[tokio::test]
+    async fn loop_pending_without_marker_is_repaired_on_tick() {
+        let key = test_key();
+        let (runner, calls) = recording_runner();
+        let (dir, state, opts) =
+            staged_updater("repair", &key, Some("echoeye.service"), runner).await;
+        pending_state_file(&dir);
+        assert!(read_pending_marker(&dir).unwrap().is_none(), "the stand has no marker");
+        let mut update = UpdateLoop::new(state, opts);
+
+        let out = update.tick().await.unwrap();
+        assert_eq!(
+            (out.before, out.after),
+            (ReleaseState::Pending, ReleaseState::Pending),
+            "{}",
+            out.reason
+        );
+        assert!(matches!(out.restart, Some(RestartAction::Requested { .. })), "{:?}", out.restart);
+        assert_eq!(read_pending_marker(&dir).unwrap(), Some(v(TARGET)), "the marker is back");
+        assert_eq!(current_version(&dir).unwrap(), Some(v(TARGET)));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let bytes = std::fs::read(update_state_path(&dir)).unwrap();
+
+        let again = update.tick().await.unwrap();
+        assert_eq!(
+            (again.before, again.after),
+            (ReleaseState::Pending, ReleaseState::Pending)
+        );
+        assert!(again.restart.is_none(), "the marker is there — nothing to repair");
+        assert_eq!(calls.lock().unwrap().len(), 1, "no second restart");
+        assert_eq!(
+            std::fs::read(update_state_path(&dir)).unwrap(),
+            bytes,
+            "the state file is not rewritten"
+        );
+        cleanup(&[&dir]);
+    }
+
+    /// 19. A failing restart (DECISIONS §10): the tick still ends `Ok`,
+    /// the disk keeps `pending` + the marker + `current` → 0.3.0; the next
+    /// tick neither retries the restart nor rewrites the file.
+    #[tokio::test]
+    async fn loop_failed_restart_keeps_pending_and_does_not_retry() {
+        let key = test_key();
+        let (runner, calls) = failing_runner();
+        let (dir, state, opts) =
+            staged_updater("fail-restart", &key, Some("echoeye.service"), runner).await;
+        let mut update = UpdateLoop::new(state, opts);
+
+        let out = update.tick().await.unwrap();
+        assert_eq!(out.after, ReleaseState::Pending, "{}", out.reason);
+        assert!(out.restart.is_some());
+        assert_eq!(load_update_state(&dir).unwrap().state, ReleaseState::Pending);
+        assert_eq!(read_pending_marker(&dir).unwrap(), Some(v(TARGET)));
+        assert_eq!(current_version(&dir).unwrap(), Some(v(TARGET)));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let bytes = std::fs::read(update_state_path(&dir)).unwrap();
+
+        let again = update.tick().await.unwrap();
+        assert_eq!(
+            (again.before, again.after),
+            (ReleaseState::Pending, ReleaseState::Pending)
+        );
+        assert!(again.restart.is_none(), "no retry");
+        assert_eq!(calls.lock().unwrap().len(), 1, "the runner is not asked again");
+        assert_eq!(
+            std::fs::read(update_state_path(&dir)).unwrap(),
+            bytes,
+            "the state file is not rewritten"
+        );
+        cleanup(&[&dir]);
+    }
+
+    // ---------- 20–25: the command channel (7b-2) ----------
+
+    /// 20. `release apply 0.3.0` through the real channel, a unit name
+    /// set: the command does not care about the mode (here `manual`), the
+    /// effects run, the answer is `pending` without a restart command,
+    /// the unit is restarted — after the answer.
+    #[tokio::test]
+    async fn loop_apply_command_restarts_under_systemd() {
+        let key = test_key();
+        let (runner, calls) = recording_runner();
+        let (dir, state, mut opts) =
+            staged_updater("cmd-apply", &key, Some("echoeye.service"), runner).await;
+        state.set_update_config(UpdateConfig {
+            mode: UpdateMode::Manual,
+            wave: 0,
+            ..UpdateConfig::default()
+        });
+        opts.tick_secs = 60;
+        let handle = spawn_update_loop(state.clone(), opts);
+
+        let out = tokio::time::timeout(Duration::from_secs(3), state.update_commands().apply(v(TARGET)))
+            .await
+            .expect("answered without waiting for the tick")
+            .unwrap();
+        assert_eq!(out.state, ReleaseState::Pending, "{}", out.reason);
+        assert!(out.restart_cmd.is_none(), "{:?}", out.restart_cmd);
+        assert_eq!(out.target, Some(v(TARGET)));
+        assert_eq!(load_update_state(&dir).unwrap().state, ReleaseState::Pending);
+        assert_eq!(read_pending_marker(&dir).unwrap(), Some(v(TARGET)));
+        assert_eq!(current_version(&dir).unwrap(), Some(v(TARGET)));
+        assert_eq!(
+            restart_calls(&calls, 1).await,
+            vec!["echoeye.service".to_string()],
+            "restarted after the answer"
+        );
+        handle.abort();
+        cleanup(&[&dir]);
+    }
+
+    /// 21. `release apply` without a unit name: `current` is switched, the
+    /// runner is not asked, the answer carries the operator's restart
+    /// command.
+    #[tokio::test]
+    async fn loop_apply_command_without_unit_name_answers_with_restart_cmd() {
+        let key = test_key();
+        let (runner, calls) = recording_runner();
+        let (dir, state, mut opts) = staged_updater("cmd-nounit", &key, None, runner).await;
+        opts.tick_secs = 60;
+        let handle = spawn_update_loop(state.clone(), opts);
+
+        let out = tokio::time::timeout(Duration::from_secs(3), state.update_commands().apply(v(TARGET)))
+            .await
+            .expect("answered without waiting for the tick")
+            .unwrap();
+        assert_eq!(out.state, ReleaseState::Pending, "{}", out.reason);
+        let command = out.restart_cmd.as_deref().expect("restart_cmd for the operator");
+        assert!(command.contains("рестарт руками"), "{command}");
+        assert!(command.contains("0.3.0"), "{command}");
+        assert_eq!(current_version(&dir).unwrap(), Some(v(TARGET)));
+        assert!(calls.lock().unwrap().is_empty(), "the runner is not asked");
+        handle.abort();
+        cleanup(&[&dir]);
+    }
+
+    /// 22. `apply` for a version that is not the staged one → `Err` naming
+    /// the staged one; `apply` in `idle` → `Err` naming the state; the
+    /// file and `current` stay as they were, the runner is not asked.
+    #[tokio::test]
+    async fn loop_apply_command_refuses_other_version_and_other_state() {
+        let key = test_key();
+        let (runner, calls) = recording_runner();
+        let (dir, state, mut opts) =
+            staged_updater("cmd-refuse", &key, Some("echoeye.service"), runner).await;
+        opts.tick_secs = 60;
+        let handle = spawn_update_loop(state.clone(), opts);
+        let file = update_state_path(&dir);
+        let before = std::fs::read(&file).unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(3), state.update_commands().apply(v("0.3.1")))
+            .await
+            .expect("answered")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("0.3.0") && err.contains("0.3.1"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "the file is untouched");
+        assert_eq!(current_version(&dir).unwrap(), Some(v("0.2.0")));
+
+        saved_state(&dir, ReleaseState::Idle);
+        let before = std::fs::read(&file).unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(3), state.update_commands().apply(v(TARGET)))
+            .await
+            .expect("answered")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("idle") && err.contains("staged"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "the file is untouched");
+        assert!(calls.lock().unwrap().is_empty(), "the runner is not asked");
+        handle.abort();
+        cleanup(&[&dir]);
+    }
+
+    /// 23. `release unblock 0.3.0`: the deny-list loses it, on disk and in
+    /// the answer; a version that was not in the list is still `Ok` and
+    /// changes nothing.
+    #[tokio::test]
+    async fn loop_unblock_command_clears_blocked_and_answers() {
+        let key = test_key();
+        let (runner, calls) = recording_runner();
+        let (dir, state, mut opts) =
+            staged_updater("cmd-unblock", &key, Some("echoeye.service"), runner).await;
+        let mut st = load_update_state(&dir).unwrap();
+        st.blocked = vec![v(TARGET), v("0.3.1")];
+        save_update_state(&dir, &st).unwrap();
+        opts.tick_secs = 60;
+        let handle = spawn_update_loop(state.clone(), opts);
+
+        let out = tokio::time::timeout(Duration::from_secs(3), state.update_commands().unblock(v(TARGET)))
+            .await
+            .expect("answered")
+            .unwrap();
+        assert_eq!(out.state, ReleaseState::Staged, "{}", out.reason);
+        assert_eq!(out.blocked, vec![v("0.3.1")]);
+        assert_eq!(load_update_state(&dir).unwrap().blocked, vec![v("0.3.1")]);
+
+        let out = tokio::time::timeout(Duration::from_secs(3), state.update_commands().unblock(v("0.9.9")))
+            .await
+            .expect("answered")
+            .unwrap();
+        assert_eq!(out.blocked, vec![v("0.3.1")], "a version not in the list changes nothing");
+        assert_eq!(load_update_state(&dir).unwrap().blocked, vec![v("0.3.1")]);
+        assert!(calls.lock().unwrap().is_empty(), "the runner is not asked");
+        handle.abort();
+        cleanup(&[&dir]);
+    }
+
+    /// 24. No loop published its sender: a closed handle, and the handle
+    /// of a state without a loop, answer every command with an `Err`.
+    #[tokio::test]
+    async fn loop_commands_without_loop_are_an_error() {
+        let err = UpdateCommands::closed().apply(v(TARGET)).await.unwrap_err();
+        assert!(err.to_string().contains("not running"), "{err:#}");
+        let err = UpdateCommands::closed().unblock(v(TARGET)).await.unwrap_err();
+        assert!(err.to_string().contains("not running"), "{err:#}");
+        let state = NodeState::new(NetworkConfig::bootstrap(SECRET.into(), "no-loop".into()));
+        let err = state.update_commands().apply(v(TARGET)).await.unwrap_err();
+        assert!(err.to_string().contains("not running"), "{err:#}");
+    }
+
+    /// 25. The spawned loop with `tick_secs = 60`: a command is answered
+    /// at once — it does not wait for the first tick — and the restart
+    /// follows the answer.
+    #[tokio::test]
+    async fn loop_spawned_loop_answers_command_before_first_tick() {
+        let key = test_key();
+        let (runner, calls) = recording_runner();
+        let (dir, state, mut opts) =
+            staged_updater("cmd-spawn", &key, Some("echoeye.service"), runner).await;
+        opts.tick_secs = 60;
+        let handle = spawn_update_loop(state.clone(), opts);
+
+        let out = tokio::time::timeout(Duration::from_secs(3), state.update_commands().apply(v(TARGET)))
+            .await
+            .expect("answered before the first tick (60 s)")
+            .unwrap();
+        assert_eq!(out.state, ReleaseState::Pending, "{}", out.reason);
+        assert_eq!(
+            restart_calls(&calls, 1).await,
+            vec!["echoeye.service".to_string()],
+            "restarted after the answer"
+        );
+        handle.abort();
+        cleanup(&[&dir]);
     }
 }

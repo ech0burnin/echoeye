@@ -117,6 +117,12 @@ pub struct NodeState {
     /// written into network.toml, never part of admin_hash, never sent in
     /// gossip (not added to the gossip reply either).
     pub update_config: Arc<RwLock<crate::release::UpdateConfig>>,
+    /// Binary releases (stage 7b-2): the sending end of the update loop's
+    /// command channel — `release apply` / `release unblock` (stage 9
+    /// routes) reach the loop through it. `None` until
+    /// `spawn_update_loop` publishes its sender; [`NodeState::update_commands`]
+    /// hands out a closed handle then (every call is an `Err`). Runtime-only.
+    pub update_commands: Arc<RwLock<Option<crate::release::UpdateCommands>>>,
 }
 
 impl NodeState {
@@ -143,6 +149,7 @@ impl NodeState {
             events,
             gossip_ok_rounds: std::sync::atomic::AtomicU64::new(0),
             update_config: Arc::new(RwLock::new(crate::release::UpdateConfig::default())),
+            update_commands: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -167,6 +174,7 @@ impl NodeState {
             events,
             gossip_ok_rounds: std::sync::atomic::AtomicU64::new(0),
             update_config: Arc::new(RwLock::new(crate::release::UpdateConfig::default())),
+            update_commands: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -319,6 +327,24 @@ impl NodeState {
     /// guard outlives this call).
     pub fn update_config(&self) -> crate::release::UpdateConfig {
         self.update_config.read().unwrap().clone()
+    }
+
+    /// Stage 7b-2: publish the update loop's command channel. Called by
+    /// `spawn_update_loop` before the loop task is spawned; nothing else
+    /// writes the field.
+    pub fn set_update_commands(&self, cmds: crate::release::UpdateCommands) {
+        *self.update_commands.write().unwrap() = Some(cmds);
+    }
+
+    /// Stage 7b-2: the handle to the update loop's commands (a copy — no
+    /// guard outlives this call). No loop has published its sender → a
+    /// closed handle: every call is an `Err`.
+    pub fn update_commands(&self) -> crate::release::UpdateCommands {
+        self.update_commands
+            .read()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(crate::release::UpdateCommands::closed)
     }
 
     /// Atomically persist the current config view (tmp file + rename).
