@@ -25,11 +25,22 @@ Node `address` and `ssh.host` accept **domains as well as IPs** (`host:port`; IP
 
 ## Building
 
+A debug build needs nothing special:
+
 ```bash
-cargo build --release
+cargo build
 ```
 
-Requires Rust 1.75+.
+A release binary carries the **release public key** baked in (`ECHOEYE_RELEASE_PUBKEY`, checked by `build.rs`): without a key a release build is an error, because such a node could never update itself.
+
+```bash
+echoeye release keygen     # once, on the build host (any build of this version): creates the private key (0600, outside the repo) and prints the public key
+# put the printed public key into release.pubkey in the repo root, then:
+./build-release.sh         # cargo build --release with the key: prints the artifact path, version and sha256
+echoeye release publish --artifact <artifact> --dir <seed node directory> --key ~/.config/echoeye/release.key
+```
+
+`ECHOEYE_ALLOW_UNSIGNED_BUILD=1 cargo build --release` builds without a key on purpose — a node that must never update (the test stand only). Requires Rust 1.75+.
 
 ## License
 
