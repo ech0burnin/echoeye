@@ -3420,16 +3420,20 @@ pub enum UpdateCommand {
     Unblock(semver::Version),
 }
 
-/// The loop's answer to an [`UpdateCommand`]: the state after it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The loop's answer to an [`UpdateCommand`]: the state after it. Also the
+/// JSON body of `POST /api/release/apply` / `unblock` (stage 9-1): `state`
+/// kebab-case, versions as strings, `target` / `restart_cmd` may be null.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CommandOutcome {
     /// The state after the command.
     pub state: ReleaseState,
     /// The version being worked on, if any.
+    #[serde(with = "version_opt_json")]
     pub target: Option<semver::Version>,
     /// The state's `reason`.
     pub reason: String,
     /// The local deny-list after the command.
+    #[serde(with = "version_vec_json")]
     pub blocked: Vec<semver::Version>,
     /// Set only when `current` was switched and the node cannot restart
     /// itself (no `EM_UNIT_NAME`): the restart command for the operator.
@@ -3467,6 +3471,13 @@ impl UpdateCommands {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         drop(rx);
         UpdateCommands { tx }
+    }
+
+    /// Whether anybody is listening: `true` when no loop was ever started
+    /// on this node or its task is gone (stage 9-1: the routes answer 503
+    /// at once instead of a send that cannot succeed).
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
     }
 
     /// One command, one answer: a failed send means no loop is listening,

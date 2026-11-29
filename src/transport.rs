@@ -1397,6 +1397,74 @@ async fn release_pin(
     }
 }
 
+/// Stage 9-1: the `version` of a `POST /api/release/apply` /
+/// `/api/release/unblock` body — a semver string; anything else is a bad body.
+fn release_version_from_body(body: &serde_json::Value) -> Result<semver::Version, String> {
+    let Some(value) = body.get("version") else {
+        return Err("version: ключ отсутствует, ожидается {\"version\": \"0.3.0\"}".into());
+    };
+    let Some(s) = value.as_str() else {
+        return Err(format!("version: ожидается строка-версия, получено {value}"));
+    };
+    semver::Version::parse(s).map_err(|e| format!("version: «{s}» не semver-версия: {e}"))
+}
+
+/// Stage 9-1: the loop's answer as an HTTP reply. `503` — no update loop
+/// listening on this node (checked first: a send could only fail);
+/// `200` — the `CommandOutcome` as JSON; `409` — the loop refused (nothing
+/// staged, another version, unreadable state...) with `{"error": <reason>}`.
+async fn release_command_reply(
+    state: &NodeState,
+    run: impl std::future::Future<Output = anyhow::Result<crate::release::CommandOutcome>>,
+) -> Response {
+    if state.update_commands().is_closed() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "на этой ноде не запущен update loop: команду обновления исполнить некому".to_string(),
+        )
+            .into_response();
+    }
+    match run.await {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": format!("{e:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// Stage 9-1: `POST /api/release/apply` (auth'd, any node): body
+/// `{"version": "0.3.0"}` — apply a `staged` release on THIS node now
+/// (`echoeye release apply <v>`); the loop runs the command at once and
+/// the reply is its outcome.
+async fn release_apply(
+    State(state): State<Arc<NodeState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let version = match release_version_from_body(&body) {
+        Ok(v) => v,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    let cmds = state.update_commands();
+    release_command_reply(&state, cmds.apply(version)).await
+}
+
+/// Stage 9-1: `POST /api/release/unblock` (auth'd, any node): body
+/// `{"version": "0.3.0"}` — the version leaves THIS node's local deny-list
+/// (`echoeye release unblock <v>`); idempotent, never restarts the node.
+async fn release_unblock(
+    State(state): State<Arc<NodeState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let version = match release_version_from_body(&body) {
+        Ok(v) => v,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    let cmds = state.update_commands();
+    release_command_reply(&state, cmds.unblock(version)).await
+}
+
 /// M2.5: unauthenticated root — point a browser at the elected parent.
 /// 307 to the parent's address when known; otherwise a JSON hint with the
 /// parent id/name and the next hop (NAT'd parent case).
@@ -1520,6 +1588,98 @@ impl NodeClient {
         let url = format!("http://{}/api/release/status", strip_scheme(addr));
         let resp = self.http.get(&url).headers(self.auth_headers()).send().await?;
         let resp = resp.error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    /// Stage 9-1: `echoeye release mode <m>` against the daemon at `addr`
+    /// (`POST /api/release/mode`); the reply is the saved `UpdateConfig`.
+    pub async fn release_mode(
+        &self,
+        addr: &str,
+        mode: crate::release::UpdateMode,
+    ) -> anyhow::Result<crate::release::UpdateConfig> {
+        let url = format!("http://{}/api/release/mode", strip_scheme(addr));
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.auth_headers())
+            .json(&serde_json::json!({ "mode": mode }))
+            .send()
+            .await?;
+        Self::decode_release_reply(resp, "release mode").await
+    }
+
+    /// Stage 9-1: `echoeye release pin <v>` (`Some`) / `release pin --clear`
+    /// (`None`) against the daemon at `addr`; the reply is the saved config.
+    pub async fn release_pin(
+        &self,
+        addr: &str,
+        pin: Option<semver::Version>,
+    ) -> anyhow::Result<crate::release::UpdateConfig> {
+        let url = format!("http://{}/api/release/pin", strip_scheme(addr));
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.auth_headers())
+            .json(&serde_json::json!({ "pin": pin.as_ref().map(ToString::to_string) }))
+            .send()
+            .await?;
+        Self::decode_release_reply(resp, "release pin").await
+    }
+
+    /// Stage 9-1: `echoeye release apply <v>` (`POST /api/release/apply`):
+    /// the loop's outcome; a refusal (HTTP 409) is an `Err` carrying the
+    /// daemon's reason.
+    pub async fn release_apply(
+        &self,
+        addr: &str,
+        version: semver::Version,
+    ) -> anyhow::Result<crate::release::CommandOutcome> {
+        let url = format!("http://{}/api/release/apply", strip_scheme(addr));
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.auth_headers())
+            .json(&serde_json::json!({ "version": version.to_string() }))
+            .send()
+            .await?;
+        Self::decode_release_reply(resp, "release apply").await
+    }
+
+    /// Stage 9-1: `echoeye release unblock <v>`
+    /// (`POST /api/release/unblock`): the loop's outcome.
+    pub async fn release_unblock(
+        &self,
+        addr: &str,
+        version: semver::Version,
+    ) -> anyhow::Result<crate::release::CommandOutcome> {
+        let url = format!("http://{}/api/release/unblock", strip_scheme(addr));
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.auth_headers())
+            .json(&serde_json::json!({ "version": version.to_string() }))
+            .send()
+            .await?;
+        Self::decode_release_reply(resp, "release unblock").await
+    }
+
+    /// Stage 9-1: a release-route reply: success decodes into `T`; an error
+    /// status keeps the daemon's explanation in the error text — the
+    /// `error` field of a JSON body (`409`) or the whole body (`400`, `503`).
+    async fn decode_release_reply<T: serde::de::DeserializeOwned>(
+        resp: reqwest::Response,
+        what: &str,
+    ) -> anyhow::Result<T> {
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let reason = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+                .unwrap_or(body);
+            anyhow::bail!("{what}: демон ответил HTTP {status}: {reason}");
+        }
         Ok(resp.json().await?)
     }
 
@@ -1916,6 +2076,22 @@ pub fn router(state: Arc<NodeState>) -> Router {
         .route(
             "/api/release/pin",
             post(release_pin).route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            )),
+        )
+        // Stage 9-1: operator commands for THIS node's update loop
+        // (`echoeye release apply|unblock`, stage 9-2) — any node.
+        .route(
+            "/api/release/apply",
+            post(release_apply).route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            )),
+        )
+        .route(
+            "/api/release/unblock",
+            post(release_unblock).route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 auth_middleware,
             )),
@@ -4527,5 +4703,156 @@ mod tests {
         assert_eq!(row(3).version, "legacy (<0.3.0)");
         assert_eq!(row(4).version, "legacy (<0.3.0)");
         assert!(row(2).legacy && row(3).legacy && row(4).legacy);
+    }
+
+    // ---------- Stage 9-1: operator commands over HTTP ----------
+
+    /// A restart runner that never runs `systemctl`: a loop started by a
+    /// test must not touch a real unit even if a command asks for it.
+    fn noop_restart_runner() -> crate::release::RestartRunner {
+        std::sync::Arc::new(|_unit: String| {
+            Box::pin(async { anyhow::Ok(()) }) as std::pin::Pin<
+                Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>,
+            >
+        })
+    }
+
+    /// A persisting node plus a LIVE update loop (ticks an hour apart, no
+    /// legacy probes, no real restarts) behind `router(state)`; the caller
+    /// aborts the loop and removes the dir (the loop holds no files open).
+    async fn node_with_live_loop(
+        name: &str,
+    ) -> (Arc<NodeState>, PathBuf, String, tokio::task::JoinHandle<()>) {
+        let (state, dir) = update_api_node(name);
+        let opts = crate::release::UpdateLoopOptions {
+            tick_secs: 3600,
+            jitter_max_secs: 0,
+            peers: std::sync::Arc::new(|| Vec::<crate::release::PeerRelstat>::new()),
+            restart_env: crate::release::RestartEnv::default(),
+            restart: noop_restart_runner(),
+            legacy_probe: false,
+        };
+        let handle = crate::release::spawn_update_loop(state.clone(), opts);
+        let addr = serve_update_api(&state).await;
+        (state, dir, addr, handle)
+    }
+
+    /// Both command routes are behind `auth_middleware`: a request without
+    /// the node's headers is never served.
+    #[tokio::test]
+    async fn release_command_routes_require_auth() {
+        let (state, dir) = update_api_node("cmd-auth");
+        let addr = serve_update_api(&state).await;
+        let plain = reqwest::Client::new();
+        for route in ["/api/release/apply", "/api/release/unblock"] {
+            let r = plain
+                .post(format!("http://{addr}{route}"))
+                .json(&serde_json::json!({ "version": "0.3.0" }))
+                .send()
+                .await
+                .unwrap();
+            assert!(!r.status().is_success(), "{route} served without auth");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A missing / non-string / non-semver `version`, a body without the
+    /// key and a non-object body are all `400` on both routes.
+    #[tokio::test]
+    async fn release_command_routes_reject_bad_body() {
+        let (state, dir) = update_api_node("cmd-badbody");
+        let addr = serve_update_api(&state).await;
+        let client = NodeClient::new("test-secret".into(), 1);
+        for route in ["/api/release/apply", "/api/release/unblock"] {
+            for body in [
+                serde_json::json!({}),
+                serde_json::json!({ "version": "x" }),
+                serde_json::json!({ "version": 3 }),
+                serde_json::json!([1]),
+            ] {
+                let r = post_authorized(&client, &addr, route, &body).await;
+                assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST, "{route} {body}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// No update loop was ever started on this node: both routes answer
+    /// `503` at once, and the client surfaces the status in its error.
+    #[tokio::test]
+    async fn release_command_routes_without_loop_answer_503() {
+        let (state, dir) = update_api_node("cmd-noloop");
+        let addr = serve_update_api(&state).await;
+        let client = NodeClient::new("test-secret".into(), 1);
+        let v = semver::Version::parse("0.3.0").unwrap();
+        let e = client.release_apply(&addr, v.clone()).await.unwrap_err();
+        assert!(format!("{e:#}").contains("503"), "apply: {e:#}");
+        let e = client.release_unblock(&addr, v).await.unwrap_err();
+        assert!(format!("{e:#}").contains("503"), "unblock: {e:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `unblock` reaches the live loop: `200`, the `CommandOutcome` as JSON
+    /// (every field on the wire), the version is not in the deny-list.
+    #[tokio::test]
+    async fn release_unblock_route_reaches_the_live_loop() {
+        let (_state, dir, addr, loop_handle) = node_with_live_loop("cmd-unblock").await;
+        let client = NodeClient::new("test-secret".into(), 1);
+        let v = semver::Version::parse("0.3.0").unwrap();
+        let out = client.release_unblock(&addr, v.clone()).await.unwrap();
+        assert!(!out.blocked.contains(&v), "{out:?}");
+        assert_eq!(out.state, crate::release::ReleaseState::Idle);
+        let r = post_authorized(&client, &addr, "/api/release/unblock", &serde_json::json!({ "version": "0.3.0" }))
+            .await;
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = r.json().await.unwrap();
+        for key in ["state", "target", "reason", "blocked", "restart_cmd"] {
+            assert!(body.get(key).is_some(), "no `{key}` in {body}");
+        }
+        loop_handle.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `apply` on a node with nothing staged: the loop refuses, the route
+    /// answers `409` with `{"error": …}`, the client carries the reason.
+    #[tokio::test]
+    async fn release_apply_route_refuses_when_nothing_is_staged() {
+        let (_state, dir, addr, loop_handle) = node_with_live_loop("cmd-apply").await;
+        let client = NodeClient::new("test-secret".into(), 1);
+        let e = client
+            .release_apply(&addr, semver::Version::parse("0.3.0").unwrap())
+            .await
+            .unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains("409"), "{text}");
+        assert!(text.len() > "release apply: демон ответил HTTP 409 Conflict: ".len(), "{text}");
+        let r = post_authorized(&client, &addr, "/api/release/apply", &serde_json::json!({ "version": "0.3.0" }))
+            .await;
+        assert_eq!(r.status(), reqwest::StatusCode::CONFLICT);
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert!(body.get("error").and_then(|e| e.as_str()).is_some_and(|s| !s.is_empty()), "{body}");
+        loop_handle.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The client halves of `release mode` / `release pin` (the routes are
+    /// stage 7a): the saved config comes back with the new value.
+    #[tokio::test]
+    async fn node_client_release_mode_and_pin_talk_to_the_daemon() {
+        let (state, dir) = update_api_node("cmd-modepin");
+        let addr = serve_update_api(&state).await;
+        let client = NodeClient::new("test-secret".into(), 1);
+        let v = semver::Version::parse("0.3.0").unwrap();
+        let cfg = client
+            .release_mode(&addr, crate::release::UpdateMode::Manual)
+            .await
+            .unwrap();
+        assert_eq!(cfg.mode, crate::release::UpdateMode::Manual);
+        let cfg = client.release_pin(&addr, Some(v.clone())).await.unwrap();
+        assert_eq!(cfg.pin, Some(v));
+        assert_eq!(cfg.mode, crate::release::UpdateMode::Manual, "pin keeps the mode");
+        let cfg = client.release_pin(&addr, None).await.unwrap();
+        assert_eq!(cfg.pin, None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
