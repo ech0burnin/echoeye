@@ -315,6 +315,41 @@ impl NodeState {
         true
     }
 
+    /// Stage 10a-2: the `POST /api/release/announce` half of
+    /// `apply_release` — the same verify-first merge and the same `Replace`
+    /// storage, done under ONE write guard, and the merge decision is
+    /// reported to the route (it answers `200` for `Replace` and `Same`
+    /// only). A build without the baked key rejects everything.
+    pub fn announce_release(
+        &self,
+        incoming: &crate::release::ReleaseAnnounce,
+    ) -> (crate::release::ReleaseMerge, bool) {
+        // Copy the key out and drop the read guard BEFORE taking the write
+        // lock (VerifyingKey is Copy; never hold two guards here).
+        let pubkey = *self.release_pubkey.read().unwrap();
+        let mut local = self.release.write().unwrap();
+        let decision = crate::release::merge_release(local.as_ref(), incoming, pubkey.as_ref());
+        if !matches!(decision, crate::release::ReleaseMerge::Replace) {
+            return (decision, false);
+        }
+        *local = Some(incoming.clone());
+        if let Some(dir) = self.persist_path.as_deref().and_then(|p| p.parent()) {
+            if let Err(e) = crate::release::save_release_cache(dir, incoming) {
+                tracing::warn!(error = %e, "release cache write failed");
+            }
+        }
+        // Already verified and parsed by merge_release; this is for the log
+        // line only (the manifest carries no secrets).
+        if let Ok(m) = serde_json::from_str::<crate::release::ReleaseManifest>(&incoming.payload) {
+            tracing::info!(
+                version = %m.version,
+                key_id = %m.key_id,
+                "release announce accepted"
+            );
+        }
+        (crate::release::ReleaseMerge::Replace, true)
+    }
+
     /// Stage 3: merge an inbound release announce — verified first, then
     /// strictly forward by semver (see release::merge_release). `Replace`
     /// stores it in `self.release` and refreshes the `release.json` cache
@@ -1465,6 +1500,133 @@ async fn release_unblock(
     release_command_reply(&state, cmds.unblock(version)).await
 }
 
+/// Stage 10a-2: what the seed node's daemon answers to
+/// `echoeye release publish` (`POST /api/release/announce`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnnounceReply {
+    /// The envelope was accepted: it is this node's release now, and the
+    /// next gossip round spreads it.
+    pub ok: bool,
+    /// Version of the accepted manifest.
+    pub version: String,
+    /// The node already held this exact envelope (byte-identical payload
+    /// and signature) — accepted again, nothing changed.
+    pub same: bool,
+}
+
+/// Stage 10a-2: the signed envelope of a `POST /api/release/announce` body.
+/// `payload` is the publisher's canonical JSON as ONE STRING — the signature
+/// covers exactly those bytes, so the daemon never re-serialises it; an
+/// embedded JSON object would not round-trip byte-for-byte and is refused.
+fn release_envelope_from_body(body: &serde_json::Value) -> Result<(String, String), String> {
+    let (Some(payload), Some(sig)) = (body.get("payload"), body.get("sig")) else {
+        return Err("payload/sig: ожидается {\"payload\": \"<json манифеста>\", \"sig\": \"<hex>\"}".into());
+    };
+    let Some(payload) = payload.as_str() else {
+        return Err(format!("payload: ожидается строка — канонический JSON манифеста, получено {payload}"));
+    };
+    let Some(sig) = sig.as_str() else {
+        return Err(format!("sig: ожидается hex-строка подписи, получено {sig}"));
+    };
+    Ok((payload.to_string(), sig.to_string()))
+}
+
+/// Stage 10a-2: `POST /api/release/announce` (auth'd; `echoeye release
+/// publish` posts here on the seed node's localhost — DECISIONS §7). Body
+/// `{"payload": "<canonical manifest JSON>", "sig": "<hex>"}`. In order:
+/// `400` — not an envelope; `503` — no release key baked into this binary
+/// (a dev build verifies nothing) or no node directory to seed into; `401`
+/// — the signature does not verify against the baked key; `409` — the
+/// announced file is not on disk under `releases/<v>/` byte-identical to
+/// the manifest, or the node already holds a later release / another
+/// payload under the same version; `200` — accepted (`same: true` when the
+/// node already held this exact envelope). The file itself never travels
+/// over HTTP: publish copied it next to network.toml before calling.
+async fn release_announce(
+    State(state): State<Arc<NodeState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let (payload, sig) = match release_envelope_from_body(&body) {
+        Ok(v) => v,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    let baked = state.release_pubkey.read().unwrap().is_some();
+    if !baked {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "release pubkey is not baked into this binary: nothing can be verified here" })),
+        )
+            .into_response();
+    }
+    let Some(node_dir) = state.persist_path.as_deref().and_then(|p| p.parent()) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "this node has no directory: nowhere to check the seeded file" })),
+        )
+            .into_response();
+    };
+    let pubkey = *state.release_pubkey.read().unwrap();
+    let manifest = match crate::release::verify_manifest(&payload, &sig, pubkey.as_ref()) {
+        Ok(m) => m,
+        Err(e) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": format!("announce not verified: {e:#}") })),
+            )
+                .into_response()
+        }
+    };
+    if let Err(e) = crate::release::check_seeded_file(node_dir, &manifest) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("seeded file: {e:#}") })),
+        )
+            .into_response();
+    }
+    let version = manifest.version.clone();
+    let incoming = crate::release::ReleaseAnnounce { payload, sig };
+    let (decision, _replaced) = state.announce_release(&incoming);
+    let accepted = |same: bool| {
+        Json(AnnounceReply {
+            ok: true,
+            version: version.clone(),
+            same,
+        })
+        .into_response()
+    };
+    match decision {
+        crate::release::ReleaseMerge::Replace => accepted(false),
+        crate::release::ReleaseMerge::Same => accepted(true),
+        crate::release::ReleaseMerge::SameVersionOtherPayload => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("release {version} is already announced with another payload") })),
+        )
+            .into_response(),
+        crate::release::ReleaseMerge::Lower => {
+            let held = state
+                .release
+                .read()
+                .unwrap()
+                .as_ref()
+                .and_then(|a| serde_json::from_str::<crate::release::ReleaseManifest>(&a.payload).ok())
+                .map(|m| m.version)
+                .unwrap_or_else(|| "?".into());
+            (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": format!("this node already holds release {held}; {version} is not forward") })),
+            )
+                .into_response()
+        }
+        // Unreachable after the verify above (same key, same bytes) — kept
+        // so the route never turns a rejection into a success.
+        crate::release::ReleaseMerge::Reject(reason) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": format!("announce not verified: {reason}") })),
+        )
+            .into_response(),
+    }
+}
+
 /// M2.5: unauthenticated root — point a browser at the elected parent.
 /// 307 to the parent's address when known; otherwise a JSON hint with the
 /// parent id/name and the next hop (NAT'd parent case).
@@ -1662,6 +1824,27 @@ impl NodeClient {
             .send()
             .await?;
         Self::decode_release_reply(resp, "release unblock").await
+    }
+
+    /// Stage 10a-2: `echoeye release publish` → the seed node's daemon
+    /// (`POST /api/release/announce`): the signed envelope, `payload` as the
+    /// one canonical string it was signed as. The reply says whether the
+    /// node took it and whether it already had it.
+    pub async fn release_announce(
+        &self,
+        addr: &str,
+        payload: &str,
+        sig: &str,
+    ) -> anyhow::Result<AnnounceReply> {
+        let url = format!("http://{}/api/release/announce", strip_scheme(addr));
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.auth_headers())
+            .json(&serde_json::json!({ "payload": payload, "sig": sig }))
+            .send()
+            .await?;
+        Self::decode_release_reply(resp, "release announce").await
     }
 
     /// Stage 9-1: a release-route reply: success decodes into `T`; an error
@@ -2092,6 +2275,17 @@ pub fn router(state: Arc<NodeState>) -> Router {
         .route(
             "/api/release/unblock",
             post(release_unblock).route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            )),
+        )
+        // Stage 10a-2: the publish side's entry point — `echoeye release
+        // publish` hands the signed envelope to the seed node's daemon
+        // (localhost); the file itself was copied into `releases/<v>/`
+        // before the call, gossip spreads the manifest from here.
+        .route(
+            "/api/release/announce",
+            post(release_announce).route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 auth_middleware,
             )),
@@ -4853,6 +5047,182 @@ mod tests {
         assert_eq!(cfg.mode, crate::release::UpdateMode::Manual, "pin keeps the mode");
         let cfg = client.release_pin(&addr, None).await.unwrap();
         assert_eq!(cfg.pin, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ---------- stage 10a-2: POST /api/release/announce ----------
+
+    /// A seed node exactly as `echoeye release publish` leaves it: the test
+    /// release key is "baked" and `version` is on disk under
+    /// `releases/<version>/echoeye` for THIS machine's target.
+    async fn seeded_node(
+        name: &str,
+        version: &str,
+    ) -> (
+        Arc<NodeState>,
+        PathBuf,
+        ed25519_dalek::SigningKey,
+        crate::release::PublishedRelease,
+    ) {
+        let (state, dir) = update_api_node(name);
+        let key = release_key();
+        state.set_release_pubkey(Some(key.verifying_key()));
+        let artifact = dir.join("artifact");
+        std::fs::write(&artifact, b"fake echoeye binary, not empty").unwrap();
+        let published = crate::release::publish_local(
+            &dir,
+            &artifact,
+            version,
+            &key,
+            &crate::release::current_target(),
+            "0.3.0",
+        )
+        .unwrap();
+        (state, dir, key, published)
+    }
+
+    /// The body `echoeye release publish` posts: the signed envelope, the
+    /// payload as the one canonical string it was signed as.
+    fn announce_body(ann: &crate::release::ReleaseAnnounce) -> serde_json::Value {
+        json!({ "payload": ann.payload, "sig": ann.sig })
+    }
+
+    #[tokio::test]
+    async fn announce_route_refuses_a_body_that_is_not_an_envelope_and_a_build_without_key() {
+        let (state, dir) = update_api_node("ann-shape");
+        let addr = serve_update_api(&state).await;
+        let client = NodeClient::new("test-secret".into(), 1);
+
+        // Not an envelope: no sig; payload as an embedded object.
+        let r = post_authorized(&client, &addr, "/api/release/announce", &json!({ "payload": "{}" }))
+            .await;
+        assert_eq!(r.status(), 400);
+        let r = post_authorized(
+            &client,
+            &addr,
+            "/api/release/announce",
+            &json!({ "payload": { "version": "0.3.0" }, "sig": "00" }),
+        )
+        .await;
+        assert_eq!(r.status(), 400);
+
+        // No token: the middleware guards the route like every /api one.
+        let r = reqwest::Client::new()
+            .post(format!("http://{addr}/api/release/announce"))
+            .json(&json!({ "payload": "{}", "sig": "00" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+
+        // A dev build carries no release key: nothing can be verified, so
+        // even a well-formed envelope is refused before any parsing.
+        let ann = release_announce(&release_key(), "0.3.0");
+        let r = post_authorized(&client, &addr, "/api/release/announce", &announce_body(&ann)).await;
+        assert_eq!(r.status(), 503);
+        assert!(state.snapshot_msg().release.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn announce_route_checks_the_signature_then_the_seeded_file() {
+        let (state, dir, key, published) = seeded_node("ann-guard", "0.3.0").await;
+        let addr = serve_update_api(&state).await;
+        let client = NodeClient::new("test-secret".into(), 1);
+
+        // Right key, one hex nibble of the signature flipped.
+        let mut tampered = published.announce.clone();
+        let flip = if tampered.sig.starts_with('0') { '1' } else { '0' };
+        tampered.sig = format!("{flip}{}", &tampered.sig[1..]);
+        let r = post_authorized(&client, &addr, "/api/release/announce", &announce_body(&tampered)).await;
+        assert_eq!(r.status(), 401, "a damaged signature is refused before any file is looked at");
+
+        // Another publisher's key: 401 as well.
+        let foreign = release_announce(&release_key(), "0.3.0");
+        let r = post_authorized(&client, &addr, "/api/release/announce", &announce_body(&foreign)).await;
+        assert_eq!(r.status(), 401);
+
+        // Right key, valid signature — but nothing is seeded for 0.3.1.
+        let unseeded = release_announce(&key, "0.3.1");
+        let r = post_authorized(&client, &addr, "/api/release/announce", &announce_body(&unseeded)).await;
+        assert_eq!(r.status(), 409);
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert!(body["error"].as_str().unwrap().contains("seeded file"), "{body}");
+
+        // The file was seeded, then damaged on disk.
+        std::fs::write(&published.file, b"damaged after publish").unwrap();
+        let r = post_authorized(&client, &addr, "/api/release/announce", &announce_body(&published.announce)).await;
+        assert_eq!(r.status(), 409);
+        assert!(state.snapshot_msg().release.is_none(), "a refused announce never becomes the node's release");
+        assert!(!dir.join(crate::release::RELEASE_CACHE_FILENAME).exists(), "and is never cached");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn announce_route_accepts_caches_and_answers_same_on_a_repeat() {
+        let (state, dir, key, published) = seeded_node("ann-accept", "0.3.0").await;
+        let addr = serve_update_api(&state).await;
+        let client = NodeClient::new("test-secret".into(), 1);
+
+        // The client method `echoeye release publish` uses.
+        let reply = client
+            .release_announce(&addr, &published.announce.payload, &published.announce.sig)
+            .await
+            .unwrap();
+        assert_eq!(
+            reply,
+            AnnounceReply { ok: true, version: "0.3.0".into(), same: false }
+        );
+        assert_eq!(
+            state.snapshot_msg().release.as_ref(),
+            Some(&published.announce),
+            "the next gossip round spreads it"
+        );
+        assert_eq!(
+            crate::release::load_release_cache(&dir, Some(&key.verifying_key())).as_ref(),
+            Some(&published.announce),
+            "cached like a gossip-delivered announce"
+        );
+
+        // The same envelope again: accepted, nothing changes.
+        let reply = client
+            .release_announce(&addr, &published.announce.payload, &published.announce.sig)
+            .await
+            .unwrap();
+        assert_eq!(reply, AnnounceReply { ok: true, version: "0.3.0".into(), same: true });
+
+        // A second release goes forward, and then the old one is not forward.
+        let artifact = dir.join("artifact");
+        let next = crate::release::publish_local(
+            &dir,
+            &artifact,
+            "0.3.1",
+            &key,
+            &crate::release::current_target(),
+            "0.3.0",
+        )
+        .unwrap();
+        let reply = client
+            .release_announce(&addr, &next.announce.payload, &next.announce.sig)
+            .await
+            .unwrap();
+        assert_eq!(reply, AnnounceReply { ok: true, version: "0.3.1".into(), same: false });
+        let e = client
+            .release_announce(&addr, &published.announce.payload, &published.announce.sig)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("already holds release 0.3.1"), "{e:#}");
+
+        // Same version, another payload under the same key: a conflict too.
+        let mut resign = next.manifest.clone();
+        resign.released_at = "2026-11-29T00:00:00Z".into();
+        let other_payload = crate::release::sign_manifest(&resign, &key).unwrap();
+        let e = client
+            .release_announce(&addr, &other_payload.payload, &other_payload.sig)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("another payload"), "{e:#}");
+        assert_eq!(state.snapshot_msg().release.as_ref(), Some(&next.announce));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
