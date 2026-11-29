@@ -74,7 +74,8 @@ enum Commands {
         #[arg(default_value = ".")]
         dir: String,
     },
-    /// Release management: `status` now; mode/pin/apply/unblock/publish arrive in stages 9-10
+    /// Release management: status, mode, pin, apply, unblock
+    /// (`publish` arrives in stage 10)
     Release {
         #[command(subcommand)]
         command: ReleaseCommands,
@@ -88,6 +89,41 @@ enum ReleaseCommands {
         /// Directory containing network.toml
         #[arg(default_value = ".")]
         dir: String,
+    },
+    /// Set the update policy of THIS node's daemon (the daemon writes update.toml)
+    Mode {
+        /// Directory containing network.toml
+        #[arg(default_value = ".")]
+        dir: String,
+        /// auto | staged | manual (`manual` = the former `off`: nothing is downloaded on its own)
+        mode: String,
+    },
+    /// Hold one version (`pin <v>`) or drop the hold (`pin --clear`)
+    Pin {
+        /// Directory containing network.toml
+        #[arg(default_value = ".")]
+        dir: String,
+        /// Version to hold, e.g. 0.3.0
+        version: Option<String>,
+        /// Drop the pin instead of setting one
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Switch THIS node to an already downloaded version; the update loop does the rest
+    Apply {
+        /// Directory containing network.toml
+        #[arg(default_value = ".")]
+        dir: String,
+        /// Version to apply, e.g. 0.3.0
+        version: String,
+    },
+    /// Remove a version from THIS node's local deny-list (never restarts the node)
+    Unblock {
+        /// Directory containing network.toml
+        #[arg(default_value = ".")]
+        dir: String,
+        /// Version to unblock, e.g. 0.3.0
+        version: String,
     },
 }
 
@@ -110,6 +146,20 @@ async fn main() -> anyhow::Result<()> {
         Commands::ChannelClear { dir } => echoeye::cli::channel_clear(&dir).await,
         Commands::Release { command } => match command {
             ReleaseCommands::Status { dir } => echoeye::cli::release_status(&dir).await,
+            ReleaseCommands::Mode { dir, mode } => {
+                echoeye::cli::release_mode(&dir, &mode).await.map(|_| ())
+            }
+            ReleaseCommands::Pin { dir, version, clear } => {
+                echoeye::cli::release_pin(&dir, version.as_deref(), clear)
+                    .await
+                    .map(|_| ())
+            }
+            ReleaseCommands::Apply { dir, version } => {
+                echoeye::cli::release_apply(&dir, &version).await.map(|_| ())
+            }
+            ReleaseCommands::Unblock { dir, version } => {
+                echoeye::cli::release_unblock(&dir, &version).await.map(|_| ())
+            }
         },
     }
 }

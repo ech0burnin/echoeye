@@ -970,6 +970,139 @@ pub async fn status(dir: &str) -> Result<()> {
     Ok(())
 }
 
+// ---------- Stage 9-2: operator commands (thin wrappers over NodeClient) ----------
+
+/// 9-2: port and secret of THIS node's daemon — the same dial `release
+/// status` uses.
+fn release_client(dir: &str) -> Result<(NodeClient, String)> {
+    let cfg = load_cfg_for_api(dir)?;
+    let addr = api_addr(&cfg);
+    Ok((NodeClient::new(cfg.auth.network_secret.as_str().into(), cfg.self_id), addr))
+}
+
+/// 9-2: a command that did not reach the daemon is NOT done. Say so with
+/// the daemon's own reason (a refused `apply` carries its text) — there is
+/// no offline fallback for a command.
+fn release_cmd_error(what: &str, addr: &str, e: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("{what}: демон на {addr} не выполнил команду — {e:#}")
+}
+
+/// 9-2: the three modes of DECISIONS §3. `off` is not one: `manual` is its
+/// replacement.
+fn parse_update_mode(s: &str) -> Result<crate::release::UpdateMode> {
+    match s.trim() {
+        "auto" => Ok(crate::release::UpdateMode::Auto),
+        "staged" => Ok(crate::release::UpdateMode::Staged),
+        "manual" => Ok(crate::release::UpdateMode::Manual),
+        other => anyhow::bail!("неизвестный режим {other:?}: ожидается auto | staged | manual"),
+    }
+}
+
+fn mode_name(mode: &crate::release::UpdateMode) -> &'static str {
+    match mode {
+        crate::release::UpdateMode::Auto => "auto",
+        crate::release::UpdateMode::Staged => "staged",
+        crate::release::UpdateMode::Manual => "manual",
+    }
+}
+
+fn parse_version(s: &str) -> Result<semver::Version> {
+    semver::Version::parse(s.trim())
+        .with_context(|| format!("не похоже на версию (например 0.3.0): {s:?}"))
+}
+
+/// 9-2: the one line `release mode` / `release pin` print: policy and hold.
+fn format_update_policy(cfg: &crate::release::UpdateConfig) -> String {
+    format!(
+        "mode {}, pin {}",
+        mode_name(&cfg.mode),
+        cfg.pin.as_ref().map(|v| v.to_string()).unwrap_or_else(|| "нет".to_string())
+    )
+}
+
+/// 9-2: the answer of the update loop as one line, plus a second one when
+/// the node cannot restart itself and names the command for the operator.
+fn format_command_outcome(
+    verb: &str,
+    version: &semver::Version,
+    out: &crate::release::CommandOutcome,
+) -> String {
+    let blocked = out.blocked.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ");
+    let target = out.target.as_ref().map(|v| v.to_string()).unwrap_or_else(|| "-".to_string());
+    let mut text = format!(
+        "{verb} {version}: state {}, target {target}, blocked [{blocked}] — {}",
+        out.state.as_str(),
+        out.reason
+    );
+    if let Some(cmd) = &out.restart_cmd {
+        text.push_str(&format!("\nнода не может перезапуститься сама — выполни: {cmd}"));
+    }
+    text
+}
+
+/// 9-2: `echoeye release mode <auto|staged|manual> [DIR]` — the update
+/// policy of THIS node's daemon; the daemon writes `update.toml` (stage 7a).
+/// Returns the saved config (printed as one line).
+pub async fn release_mode(dir: &str, mode: &str) -> Result<crate::release::UpdateConfig> {
+    let mode = parse_update_mode(mode)?;
+    let (client, addr) = release_client(dir)?;
+    let saved = client
+        .release_mode(&addr, mode)
+        .await
+        .map_err(|e| release_cmd_error("release mode", &addr, &e))?;
+    println!("{}", format_update_policy(&saved));
+    Ok(saved)
+}
+
+/// 9-2: `echoeye release pin <v> [DIR]` holds one version, `pin --clear`
+/// drops the hold. Exactly one of the two — checked before any network I/O.
+pub async fn release_pin(
+    dir: &str,
+    version: Option<&str>,
+    clear: bool,
+) -> Result<crate::release::UpdateConfig> {
+    let pin = match (version, clear) {
+        (Some(_), true) => anyhow::bail!("release pin: либо версия, либо --clear — не оба сразу"),
+        (None, false) => anyhow::bail!("release pin: укажи версию (например 0.3.0) или --clear"),
+        (Some(v), false) => Some(parse_version(v)?),
+        (None, true) => None,
+    };
+    let (client, addr) = release_client(dir)?;
+    let saved = client
+        .release_pin(&addr, pin)
+        .await
+        .map_err(|e| release_cmd_error("release pin", &addr, &e))?;
+    println!("{}", format_update_policy(&saved));
+    Ok(saved)
+}
+
+/// 9-2: `echoeye release apply <v> [DIR]` — switch THIS node to a version
+/// that is already downloaded (state `staged`); the update loop does the
+/// rest. Returns the loop's answer (printed as one or two lines).
+pub async fn release_apply(dir: &str, version: &str) -> Result<crate::release::CommandOutcome> {
+    let version = parse_version(version)?;
+    let (client, addr) = release_client(dir)?;
+    let out = client
+        .release_apply(&addr, version.clone())
+        .await
+        .map_err(|e| release_cmd_error("release apply", &addr, &e))?;
+    println!("{}", format_command_outcome("apply", &version, &out));
+    Ok(out)
+}
+
+/// 9-2: `echoeye release unblock <v> [DIR]` — remove a version from THIS
+/// node's local deny-list (idempotent, never restarts the node).
+pub async fn release_unblock(dir: &str, version: &str) -> Result<crate::release::CommandOutcome> {
+    let version = parse_version(version)?;
+    let (client, addr) = release_client(dir)?;
+    let out = client
+        .release_unblock(&addr, version.clone())
+        .await
+        .map_err(|e| release_cmd_error("release unblock", &addr, &e))?;
+    println!("{}", format_command_outcome("unblock", &version, &out));
+    Ok(out)
+}
+
 /// 8c-2: `echoeye release status [DIR]` — print the release report of this
 /// node and its neighbours. A live daemon answers `GET /api/release/status`;
 /// if the daemon is unreachable (or older than 0.3.0) the report is rebuilt
@@ -1924,5 +2057,232 @@ mod tests {
         assert!(lines[4].contains("0.2.0 (legacy)"), "{lines:?}");
         assert!(lines[4].ends_with("[отстала]"), "{lines:?}");
         assert_eq!(lines[5], "latest 0.3.0, отстали 1, провалов 0");
+    }
+
+    // ---------- Stage 9-2: release commands over the CLI functions ----------
+
+    /// A restart runner that never runs `systemctl` (as in transport.rs
+    /// tests): a loop started by a test must not touch a real unit.
+    fn noop_restart_runner() -> crate::release::RestartRunner {
+        std::sync::Arc::new(|_unit: String| {
+            Box::pin(async { anyhow::Ok(()) }) as std::pin::Pin<
+                Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>,
+            >
+        })
+    }
+
+    /// A node whose API listens on the very port written into its
+    /// `network.toml` (a CLI function dials `127.0.0.1:<listen_port>`), with
+    /// a persist path: `update.toml` lands next to `network.toml`, and
+    /// `persist()` rewrites `network.toml` the way a gossip round does.
+    async fn spawn_update_api_dir(
+        tag: &str,
+    ) -> (Arc<transport::NodeState>, std::path::PathBuf) {
+        let mut cfg = NetworkConfig::bootstrap("test-secret".into(), "n1".into());
+        cfg.self_id = 1;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        cfg.net.listen_port = l.local_addr().unwrap().port();
+        cfg.recompute_hash();
+        let dir = tmp(tag);
+        let path = dir.join("network.toml");
+        cfg.save(&path).unwrap();
+        let state = Arc::new(transport::NodeState::with_persist(cfg, path));
+        let s = state.clone();
+        tokio::spawn(async move { axum::serve(l, transport::router(s)).await.unwrap() });
+        (state, dir)
+    }
+
+    /// The same node plus a LIVE update loop (ticks an hour apart, no legacy
+    /// probes, no real restarts). The caller aborts the handle and removes
+    /// the dir.
+    async fn spawn_update_api_dir_with_loop(
+        tag: &str,
+    ) -> (
+        Arc<transport::NodeState>,
+        std::path::PathBuf,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (state, dir) = spawn_update_api_dir(tag).await;
+        let opts = crate::release::UpdateLoopOptions {
+            tick_secs: 3600,
+            jitter_max_secs: 0,
+            peers: std::sync::Arc::new(|| Vec::<crate::release::PeerRelstat>::new()),
+            restart_env: crate::release::RestartEnv::default(),
+            restart: noop_restart_runner(),
+            legacy_probe: false,
+        };
+        let handle = crate::release::spawn_update_loop(state.clone(), opts);
+        (state, dir, handle)
+    }
+
+    #[test]
+    fn update_policy_line_renders_mode_and_pin() {
+        let mut cfg = crate::release::UpdateConfig::default();
+        cfg.mode = crate::release::UpdateMode::Manual;
+        assert_eq!(format_update_policy(&cfg), "mode manual, pin нет");
+        cfg.pin = Some(v("0.3.0"));
+        assert_eq!(format_update_policy(&cfg), "mode manual, pin 0.3.0");
+        cfg.mode = crate::release::UpdateMode::Staged;
+        assert_eq!(format_update_policy(&cfg), "mode staged, pin 0.3.0");
+    }
+
+    #[test]
+    fn command_outcome_text_has_one_line_or_a_manual_restart_hint() {
+        let out = crate::release::CommandOutcome {
+            state: crate::release::ReleaseState::Idle,
+            target: None,
+            reason: "nothing is blocked".to_string(),
+            blocked: Vec::new(),
+            restart_cmd: None,
+        };
+        assert_eq!(
+            format_command_outcome("unblock", &v("0.3.0"), &out),
+            "unblock 0.3.0: state idle, target -, blocked [] — nothing is blocked"
+        );
+        let out = crate::release::CommandOutcome {
+            target: Some(v("0.3.0")),
+            blocked: vec![v("0.2.0"), v("0.2.1")],
+            restart_cmd: Some("systemctl --user restart echoeye".to_string()),
+            ..out
+        };
+        assert_eq!(
+            format_command_outcome("apply", &v("0.3.0"), &out),
+            "apply 0.3.0: state idle, target 0.3.0, blocked [0.2.0, 0.2.1] — nothing is blocked\n\
+             нода не может перезапуститься сама — выполни: systemctl --user restart echoeye"
+        );
+    }
+
+    #[test]
+    fn update_mode_parser_accepts_three_modes_and_rejects_off() {
+        assert_eq!(parse_update_mode("auto").unwrap(), crate::release::UpdateMode::Auto);
+        assert_eq!(parse_update_mode(" staged ").unwrap(), crate::release::UpdateMode::Staged);
+        assert_eq!(parse_update_mode("manual").unwrap(), crate::release::UpdateMode::Manual);
+        let err = parse_update_mode("off").unwrap_err();
+        assert!(format!("{err:#}").contains("неизвестный режим"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn release_pin_cli_argument_rules() {
+        // Neither a version nor --clear, or both, or a non-version: refused
+        // BEFORE any network I/O — the dir does not even exist.
+        let dir = std::env::temp_dir().join("em-rel-pin-rules-does-not-exist");
+        let dir = dir.to_str().unwrap();
+        let err = release_pin(dir, None, false).await.unwrap_err();
+        assert!(format!("{err:#}").contains("--clear"), "{err:#}");
+        let err = release_pin(dir, Some("0.3.0"), true).await.unwrap_err();
+        assert!(format!("{err:#}").contains("не оба сразу"), "{err:#}");
+        let err = release_pin(dir, Some("0.x"), false).await.unwrap_err();
+        assert!(format!("{err:#}").contains("не похоже на версию"), "{err:#}");
+    }
+
+    /// DECISIONS §9, the stage-9 half of the stage-7 criterion: the CLI
+    /// `release mode manual` reaches the daemon, `update.toml` appears next
+    /// to `network.toml`, and a persist (what a gossip round does) leaves
+    /// `network.toml` byte-for-byte what it was.
+    #[tokio::test]
+    async fn release_mode_cli_writes_update_toml_and_keeps_network_toml_intact() {
+        let (state, dir) = spawn_update_api_dir("rel-mode").await;
+        let network = dir.join("network.toml");
+        let before = std::fs::read(&network).unwrap();
+        let dir_s = dir.to_str().unwrap();
+
+        // The default is `manual`: leave and come back, both through the CLI.
+        release_mode(dir_s, "auto").await.expect("daemon accepts auto");
+        assert_eq!(state.update_config().mode, crate::release::UpdateMode::Auto);
+        let saved = release_mode(dir_s, "manual").await.expect("daemon accepts manual");
+        assert_eq!(saved.mode, crate::release::UpdateMode::Manual);
+
+        let update = crate::release::update_config_path(&dir);
+        assert!(update.is_file(), "update.toml must appear next to network.toml");
+        assert_eq!(
+            crate::release::load_update_config(&dir).config.mode,
+            crate::release::UpdateMode::Manual
+        );
+        let update_before = std::fs::read(&update).unwrap();
+
+        state.persist();
+        assert_eq!(
+            std::fs::read(&network).unwrap(),
+            before,
+            "network.toml must stay byte-identical"
+        );
+        assert_eq!(
+            std::fs::read(&update).unwrap(),
+            update_before,
+            "persist must not rewrite update.toml"
+        );
+        assert_eq!(state.update_config().mode, crate::release::UpdateMode::Manual);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn release_pin_cli_sets_and_clears_through_the_daemon() {
+        let (state, dir) = spawn_update_api_dir("rel-pin").await;
+        let dir_s = dir.to_str().unwrap();
+        let saved = release_pin(dir_s, Some("0.3.0"), false).await.expect("daemon accepts the pin");
+        assert_eq!(saved.pin, Some(v("0.3.0")));
+        assert_eq!(state.update_config().pin, Some(v("0.3.0")));
+        assert_eq!(crate::release::load_update_config(&dir).config.pin, Some(v("0.3.0")));
+        let saved = release_pin(dir_s, None, true).await.expect("daemon accepts the clear");
+        assert_eq!(saved.pin, None);
+        assert_eq!(state.update_config().pin, None);
+        assert_eq!(crate::release::load_update_config(&dir).config.pin, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn release_unblock_cli_reaches_the_live_loop() {
+        let (_state, dir, loop_handle) = spawn_update_api_dir_with_loop("rel-unblock").await;
+        let out = release_unblock(dir.to_str().unwrap(), "0.3.0").await.expect("the loop answers");
+        assert_eq!(out.state, crate::release::ReleaseState::Idle);
+        assert!(!out.blocked.contains(&v("0.3.0")));
+        assert_eq!(out.restart_cmd, None, "unblock never restarts the node");
+        loop_handle.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn release_apply_cli_surfaces_the_daemon_refusal() {
+        // A live loop with nothing staged refuses: the daemon's own reason
+        // reaches the operator together with the status code.
+        let (_state, dir, loop_handle) = spawn_update_api_dir_with_loop("rel-apply").await;
+        let err = release_apply(dir.to_str().unwrap(), "0.3.0").await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.starts_with("release apply: демон на 127.0.0.1:"), "{msg}");
+        assert!(msg.contains("409"), "{msg}");
+        assert!(msg.contains("не выполнил команду"), "{msg}");
+        loop_handle.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn release_commands_cli_fail_without_daemon() {
+        // Nobody listens on a privileged port: every command fails and
+        // names the daemon it could not reach — no silent "ok".
+        let mut cfg = NetworkConfig::bootstrap("s".into(), "n1".into());
+        cfg.net.listen_port = 1;
+        let dir = tmp("rel-nodead");
+        cfg.save(&dir.join("network.toml")).unwrap();
+        let dir = dir.to_str().unwrap();
+        let e = release_mode(dir, "manual").await.unwrap_err();
+        assert!(
+            format!("{e:#}").starts_with("release mode: демон на 127.0.0.1:1 не выполнил команду"),
+            "{e:#}"
+        );
+        let e = release_pin(dir, Some("0.3.0"), false).await.unwrap_err();
+        assert!(
+            format!("{e:#}").starts_with("release pin: демон на 127.0.0.1:1 не выполнил команду"),
+            "{e:#}"
+        );
+        let e = release_apply(dir, "0.3.0").await.unwrap_err();
+        assert!(
+            format!("{e:#}").starts_with("release apply: демон на 127.0.0.1:1 не выполнил команду"),
+            "{e:#}"
+        );
+        let e = release_unblock(dir, "0.3.0").await.unwrap_err();
+        assert!(
+            format!("{e:#}").starts_with("release unblock: демон на 127.0.0.1:1 не выполнил команду"),
+            "{e:#}"
+        );
     }
 }
