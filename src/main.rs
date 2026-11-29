@@ -74,8 +74,8 @@ enum Commands {
         #[arg(default_value = ".")]
         dir: String,
     },
-    /// Release management: status, mode, pin, apply, unblock
-    /// (`publish` arrives in stage 10)
+    /// Release management: status, mode, pin, apply, unblock, keygen,
+    /// publish
     Release {
         #[command(subcommand)]
         command: ReleaseCommands,
@@ -125,6 +125,34 @@ enum ReleaseCommands {
         /// Version to unblock, e.g. 0.3.0
         version: String,
     },
+    /// Generate the RELEASE signing key (ed25519), write it private (0600)
+    /// and print only its public key. Default: ~/.config/echoeye/release.key
+    Keygen {
+        /// Where to write the private key (an existing file is never touched)
+        #[arg(long)]
+        out: Option<String>,
+    },
+    /// Sign a built artifact as THIS binary's version, seed the copy under
+    /// <dir>/releases/<version>/ and announce it to the seed node's daemon
+    /// (run it on the seed node, from the tagged release checkout)
+    Publish {
+        /// Directory containing network.toml (of the seed node)
+        #[arg(long, default_value = ".")]
+        dir: String,
+        /// The built binary to release (must print the same `--version`)
+        #[arg(long)]
+        artifact: String,
+        /// The private release key (default ~/.config/echoeye/release.key)
+        #[arg(long)]
+        key: Option<String>,
+        /// Target triple of the artifact (default: this binary's target)
+        #[arg(long)]
+        target: Option<String>,
+        /// Skip the "HEAD is exactly tag v<version> on a clean tree" check
+        /// (stand builds only — never for a production release)
+        #[arg(long)]
+        skip_tag_check: bool,
+    },
 }
 
 #[tokio::main]
@@ -159,6 +187,19 @@ async fn main() -> anyhow::Result<()> {
             }
             ReleaseCommands::Unblock { dir, version } => {
                 echoeye::cli::release_unblock(&dir, &version).await.map(|_| ())
+            }
+            ReleaseCommands::Keygen { out } => {
+                echoeye::cli::release_keygen(out.as_deref()).map(|_| ())
+            }
+            ReleaseCommands::Publish { dir, artifact, key, target, skip_tag_check } => {
+                let args = echoeye::cli::ReleasePublishArgs {
+                    dir,
+                    artifact,
+                    key,
+                    target,
+                    skip_tag_check,
+                };
+                echoeye::cli::release_publish(&args).await.map(|_| ())
             }
         },
     }

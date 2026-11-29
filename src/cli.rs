@@ -1103,6 +1103,205 @@ pub async fn release_unblock(dir: &str, version: &str) -> Result<crate::release:
     Ok(out)
 }
 
+// ---------- Stage 10a-3: release keygen and publish (DECISIONS §6, §7, answer 7) ----------
+
+/// 10a-3: the oldest node version whose updater may install a release made
+/// by `release publish` — the `min_runner` of the example manifest
+/// (DECISIONS §1). Older nodes have no binary updater and ignore the
+/// manifest altogether.
+pub const RELEASE_MIN_RUNNER: &str = "0.3.0";
+
+/// 10a-3: what `echoeye release publish` got on the command line.
+#[derive(Debug)]
+pub struct ReleasePublishArgs {
+    /// Directory containing network.toml — of the SEED node: the file is
+    /// copied under `<dir>/releases/<version>/` and announced to its daemon.
+    pub dir: String,
+    /// The built binary to release.
+    pub artifact: String,
+    /// The private release key (0600); `None` = `~/.config/echoeye/release.key`.
+    pub key: Option<String>,
+    /// Target triple of the artifact; `None` = the target of THIS binary.
+    pub target: Option<String>,
+    /// Stand builds only: skip the "HEAD is exactly tag v<version> on a
+    /// clean tree" check. Never set for a production release.
+    pub skip_tag_check: bool,
+}
+
+/// What `release publish` did — for the one who runs it.
+#[derive(Debug)]
+pub struct PublishedSummary {
+    pub version: String,
+    /// `<dir>/releases/<version>/echoeye` — in place before the announce.
+    pub file: std::path::PathBuf,
+    pub sha256: String,
+    pub key_id: String,
+    /// The seed node already held this exact envelope.
+    pub same: bool,
+}
+
+/// 10a-3: `echoeye release keygen` without the printing: a fresh ed25519
+/// release key goes to `path` (created 0600; an existing file is never
+/// touched — the library is fail-closed) and the PUBLIC key as 64 hex chars
+/// is what the command may print. The seed stays in the file.
+pub fn release_keygen_to(path: &Path) -> Result<String> {
+    let key = crate::release::generate_release_key();
+    crate::release::write_release_key_file(path, &key)
+}
+
+/// 10a-3: `echoeye release keygen [--out <path>]` — print ONLY the public
+/// key (so `PUB=$(echoeye release keygen)` works); the path is the
+/// operator's own, default `~/.config/echoeye/release.key`. Returns the
+/// public key.
+pub fn release_keygen(out: Option<&str>) -> Result<String> {
+    let path = match out {
+        Some(o) => std::path::PathBuf::from(o),
+        None => crate::release::default_release_key_path()?,
+    };
+    let pubkey = release_keygen_to(&path)?;
+    println!("{pubkey}");
+    Ok(pubkey)
+}
+
+/// 10a-3: the private key `release publish` signs with: `--key <path>`,
+/// else `~/.config/echoeye/release.key` (DECISIONS §6).
+fn release_key_path(key: Option<&str>) -> Result<std::path::PathBuf> {
+    match key {
+        Some(k) => Ok(std::path::PathBuf::from(k)),
+        None => crate::release::default_release_key_path(),
+    }
+}
+
+/// 10a-3: the version the artifact itself prints (`<artifact> --version`):
+/// the LAST whitespace-separated token of its output (clap prints
+/// `echoeye 0.2.0`). A failed run or empty output is an error.
+pub fn artifact_version(artifact: &Path) -> Result<String> {
+    let out = std::process::Command::new(artifact)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("не запустился {} --version", artifact.display()))?;
+    anyhow::ensure!(
+        out.status.success(),
+        "{} --version завершился с {}",
+        artifact.display(),
+        out.status
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let version = text
+        .split_whitespace()
+        .next_back()
+        .with_context(|| format!("{} --version ничего не напечатал", artifact.display()))?;
+    Ok(version.to_string())
+}
+
+/// 10a-3: a production release is signed only from the checkout it was
+/// built from: `repo` is a git tree whose HEAD is EXACTLY the tag
+/// `v<version>` and whose tree is clean. The stand skips this with
+/// `--skip-tag-check` (its versions carry no tags, DECISIONS §11).
+pub fn release_checkout_check(repo: &Path, version: &str) -> Result<()> {
+    let git = |args: &[&str]| -> Result<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .context("git не найден: проверка тега невозможна")?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {} в {} завершился с {}: {}",
+            args.join(" "),
+            repo.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let tag = git(&["describe", "--tags", "--exact-match", "HEAD"])?;
+    anyhow::ensure!(
+        tag == format!("v{version}"),
+        "HEAD — это тег {tag:?}, а для релиза {version} нужен ровно v{version}"
+    );
+    let dirty = git(&["status", "--porcelain"])?;
+    anyhow::ensure!(
+        dirty.is_empty(),
+        "рабочее дерево {} не чистое:\n{dirty}",
+        repo.display()
+    );
+    Ok(())
+}
+
+/// 10a-3: `echoeye release publish` — sign a built artifact as THIS binary's
+/// version (`CARGO_PKG_VERSION`), seed the copy under
+/// `<dir>/releases/<version>/` and announce it to the seed node's daemon.
+/// Order: the key (fail-closed) → the artifact's own `--version` must equal
+/// this binary's → the release-checkout check (unless skipped) → the node's
+/// `network.toml` → [`crate::release::publish_local`] → `POST
+/// /api/release/announce`. Nothing is written under `<dir>` before every
+/// local check has passed; if the daemon then refuses, the seeded file
+/// stays (the next run overwrites it) and the command fails.
+pub async fn release_publish(args: &ReleasePublishArgs) -> Result<PublishedSummary> {
+    let version = env!("CARGO_PKG_VERSION");
+    let key = crate::release::load_release_key(&release_key_path(args.key.as_deref())?)?;
+    let artifact = std::path::PathBuf::from(&args.artifact);
+    let built_as = artifact_version(&artifact)?;
+    anyhow::ensure!(
+        built_as == version,
+        "артефакт {} сообщает версию {built_as:?}, а этот бинарь — {version:?}: собери publish из той же версии",
+        artifact.display()
+    );
+    if !args.skip_tag_check {
+        let repo = std::env::current_dir().context("нет текущего каталога")?;
+        release_checkout_check(&repo, version)?;
+    }
+    let (client, addr) = release_client(&args.dir)?;
+    let target = args.target.clone().unwrap_or_else(crate::release::current_target);
+    let published = crate::release::publish_local(
+        Path::new(&args.dir),
+        &artifact,
+        version,
+        &key,
+        &target,
+        RELEASE_MIN_RUNNER,
+    )?;
+    let reply = client
+        .release_announce(&addr, &published.announce.payload, &published.announce.sig)
+        .await
+        .map_err(|e| release_cmd_error("release publish", &addr, &e))?;
+    anyhow::ensure!(reply.ok, "демон на {addr} не принял релиз {version}");
+    anyhow::ensure!(
+        reply.version == version,
+        "демон на {addr} ответил версией {:?}, а выпускалась {version:?}",
+        reply.version
+    );
+    let summary = PublishedSummary {
+        version: version.to_string(),
+        file: published.file.clone(),
+        sha256: published
+            .manifest
+            .artifacts
+            .first()
+            .map(|a| a.sha256.clone())
+            .unwrap_or_default(),
+        key_id: published.manifest.key_id.clone(),
+        same: reply.same,
+    };
+    println!(
+        "release {version}: подписан и выложен {}, sha256 {}, key {}",
+        summary.file.display(),
+        summary.sha256,
+        summary.key_id
+    );
+    println!(
+        "демон на {addr}: {}",
+        if reply.same {
+            "уже имел этот релиз"
+        } else {
+            "принял релиз — gossip разнесёт его по мешу"
+        }
+    );
+    Ok(summary)
+}
+
 /// 8c-2: `echoeye release status [DIR]` — print the release report of this
 /// node and its neighbours. A live daemon answers `GET /api/release/status`;
 /// if the daemon is unreachable (or older than 0.3.0) the report is rebuilt
@@ -2284,5 +2483,197 @@ mod tests {
             format!("{e:#}").starts_with("release unblock: демон на 127.0.0.1:1 не выполнил команду"),
             "{e:#}"
         );
+    }
+
+    // ---------- Stage 10a-3: release keygen and publish ----------
+
+    /// A stand-in for the built binary: `--version` prints what `publish`
+    /// expects — `echoeye <version>`.
+    fn fake_artifact(dir: &std::path::Path, version: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(format!("echoeye-{version}"));
+        std::fs::write(&path, format!("#!/bin/sh\nprintf 'echoeye {version}\\n'\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// `release publish` arguments for a test: the node directory, the
+    /// artifact, an explicit key, this binary's target, no tag check.
+    fn publish_args(
+        dir: &std::path::Path,
+        artifact: &std::path::Path,
+        key: &std::path::Path,
+    ) -> ReleasePublishArgs {
+        ReleasePublishArgs {
+            dir: dir.to_str().unwrap().to_string(),
+            artifact: artifact.to_str().unwrap().to_string(),
+            key: Some(key.to_str().unwrap().to_string()),
+            target: None,
+            skip_tag_check: true,
+        }
+    }
+
+    #[test]
+    fn release_keygen_writes_a_private_key_once() {
+        let dir = tmp("rel-keygen");
+        let key = dir.join("nested/release.key");
+        let pubkey = release_keygen_to(&key).expect("the key is written");
+        assert_eq!(pubkey.len(), 64, "the public key is 64 hex chars");
+        assert!(pubkey.chars().all(|c| c.is_ascii_hexdigit()), "{pubkey}");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let seed = std::fs::read_to_string(&key).unwrap();
+        assert_eq!(seed.trim().len(), 64, "the file holds the 64-hex seed and nothing else");
+        assert_ne!(seed.trim(), pubkey, "the seed is not the public key");
+        let loaded = crate::release::load_release_key(&key).expect("the file loads");
+        assert_eq!(hex::encode(loaded.verifying_key().to_bytes()), pubkey);
+        let err = release_keygen_to(&key).unwrap_err();
+        assert!(format!("{err:#}").contains("refusing to overwrite"), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(&key).unwrap(),
+            seed,
+            "the existing key is untouched"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn artifact_version_is_the_last_token_of_the_artifact_output() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("rel-artver");
+        let ok = fake_artifact(&dir, "0.2.0");
+        assert_eq!(artifact_version(&ok).unwrap(), "0.2.0");
+        let silent = dir.join("echoeye-silent");
+        std::fs::write(&silent, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(artifact_version(&silent).is_err(), "empty output is not a version");
+        let failing = dir.join("echoeye-failing");
+        std::fs::write(&failing, "#!/bin/sh\necho boom\nexit 3\n").unwrap();
+        std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = artifact_version(&failing).unwrap_err();
+        assert!(format!("{err:#}").contains("завершился с"), "{err:#}");
+        assert!(artifact_version(&dir.join("echoeye-missing")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn release_checkout_check_wants_tag_version_on_a_clean_tree() {
+        let dir = tmp("rel-checkout");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .expect("git runs")
+                .status
+                .success()
+        };
+        if !git(&["--version"]) {
+            eprintln!("git is not available: skipped");
+            return;
+        }
+        let err = release_checkout_check(&dir, "0.2.0").unwrap_err();
+        assert!(format!("{err:#}").contains("git describe"), "{err:#}");
+        assert!(git(&["init", "-q"]), "git init");
+        assert!(
+            git(&[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+                "--no-gpg-sign"
+            ]),
+            "git commit"
+        );
+        assert!(git(&["tag", "v0.2.0"]), "git tag");
+        release_checkout_check(&dir, "0.2.0").expect("HEAD is exactly v0.2.0 on a clean tree");
+        let err = release_checkout_check(&dir, "9.9.9").unwrap_err();
+        assert!(format!("{err:#}").contains("v9.9.9"), "{err:#}");
+        std::fs::write(dir.join("dirty.txt"), "x").unwrap();
+        let err = release_checkout_check(&dir, "0.2.0").unwrap_err();
+        assert!(format!("{err:#}").contains("dirty.txt"), "{err:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn release_publish_refuses_an_artifact_of_another_version() {
+        let dir = tmp("rel-pub-ver");
+        let side = tmp("rel-pub-ver-side");
+        let key = side.join("release.key");
+        release_keygen_to(&key).unwrap();
+        let artifact = fake_artifact(&side, "0.0.1");
+        let args = publish_args(&dir, &artifact, &key);
+        let err = release_publish(&args).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("сообщает версию \"0.0.1\""), "{msg}");
+        assert!(!dir.join("releases").exists(), "nothing is seeded on a refusal");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&side).unwrap();
+    }
+
+    #[tokio::test]
+    async fn release_publish_seeds_the_file_and_announces_to_the_seed_daemon() {
+        let (state, dir) = spawn_update_api_dir("rel-pub-ok").await;
+        let side = tmp("rel-pub-ok-side");
+        let key_path = side.join("release.key");
+        release_keygen_to(&key_path).unwrap();
+        let key = crate::release::load_release_key(&key_path).unwrap();
+        state.set_release_pubkey(Some(key.verifying_key()));
+        let artifact = fake_artifact(&side, env!("CARGO_PKG_VERSION"));
+        let args = publish_args(&dir, &artifact, &key_path);
+
+        let first = release_publish(&args).await.expect("the seed daemon takes the release");
+        assert!(!first.same, "the first announce is new");
+        assert_eq!(first.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(first.key_id, crate::release::key_id(&key.verifying_key()));
+        let seeded = dir.join("releases").join(env!("CARGO_PKG_VERSION")).join("echoeye");
+        assert_eq!(first.file, seeded);
+        assert_eq!(std::fs::read(&seeded).unwrap(), std::fs::read(&artifact).unwrap());
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            std::fs::metadata(&seeded).unwrap().permissions().mode() & 0o111,
+            0,
+            "the seeded copy is executable"
+        );
+        {
+            let held = state.release.read().unwrap();
+            let held = held.as_ref().expect("the node holds the announce");
+            let manifest =
+                crate::release::verify_manifest(&held.payload, &held.sig, Some(&key.verifying_key()))
+                    .expect("the held envelope verifies under the release key");
+            assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
+            assert_eq!(manifest.artifacts[0].target, crate::release::current_target());
+            assert_eq!(manifest.artifacts[0].min_runner, RELEASE_MIN_RUNNER);
+            assert_eq!(manifest.artifacts[0].sha256, first.sha256);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&side).unwrap();
+    }
+
+    #[tokio::test]
+    async fn release_publish_leaves_the_seeded_file_when_the_daemon_refuses() {
+        // A dev build has no baked key: the daemon answers 503. The local
+        // half is done by then — the file stays, the command fails and names
+        // the daemon and the status.
+        let (_state, dir) = spawn_update_api_dir("rel-pub-nokey").await;
+        let side = tmp("rel-pub-nokey-side");
+        let key = side.join("release.key");
+        release_keygen_to(&key).unwrap();
+        let artifact = fake_artifact(&side, env!("CARGO_PKG_VERSION"));
+        let args = publish_args(&dir, &artifact, &key);
+        let err = release_publish(&args).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.starts_with("release publish: демон на 127.0.0.1:"), "{msg}");
+        assert!(msg.contains("503"), "{msg}");
+        assert!(dir.join("releases").join(env!("CARGO_PKG_VERSION")).join("echoeye").is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&side).unwrap();
     }
 }
