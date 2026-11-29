@@ -35,6 +35,10 @@ pub fn init(dir: &str) -> Result<()> {
 }
 
 pub async fn run(dir: &str) -> Result<()> {
+    // Stage 10c: the stand's `before-main` insert (DECISIONS §11) — a
+    // panic before anything of the daemon starts; the launcher guard
+    // counts the restarts. A no-op in every build without the insert.
+    crate::testfail::before_main();
     let dir_path = Path::new(dir);
     let cfg = NetworkConfig::load(&dir_path.join("network.toml"))
         .with_context(|| format!("network.toml not found in {dir}; run `echoeye init` first"))?;

@@ -17,6 +17,7 @@ pub mod routing;
 pub mod selfstats;
 pub mod sitereport;
 pub mod sshmatrix;
+pub mod testfail;
 pub mod transport;
 pub mod tunnel;
 pub mod webui;

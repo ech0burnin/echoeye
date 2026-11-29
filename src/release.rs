@@ -2480,7 +2480,9 @@ async fn check_local_health(
 /// `reason` lists what stayed unsatisfied, with the last local error. Items
 /// are sticky — one successful round is the requirement, not a streak. The
 /// last poll happens at or after the deadline, so a listener that came up
-/// just in time is still seen.
+/// just in time is still seen. The stand's `gate` insert (DECISIONS §11,
+/// [`crate::testfail`]) is one more item that never gets satisfied; the
+/// failed verdict's `reason` names it.
 pub async fn run_health_gate(
     client: &crate::transport::NodeClient,
     opts: &GateOptions,
@@ -2506,7 +2508,7 @@ pub async fn run_health_gate(
         let now = std::time::Instant::now();
         let alive_ok = now >= alive_at;
         let gossip_ok = !gossip_required || gossip_seen;
-        if local_seen && gossip_ok && alive_ok {
+        if crate::testfail::gate_passes(local_seen, gossip_ok, alive_ok) {
             return GateVerdict {
                 passed: true,
                 reason: String::new(),
@@ -2530,6 +2532,9 @@ pub async fn run_health_gate(
                     "прошло {elapsed} с, нужно {}",
                     opts.alive_secs
                 ));
+            }
+            if let Some(item) = crate::testfail::gate_item() {
+                items.push(item.to_string());
             }
             return GateVerdict {
                 passed: false,

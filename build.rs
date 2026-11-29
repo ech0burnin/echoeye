@@ -8,10 +8,14 @@
 // purpose: scenario 6 of DECISIONS §11). Dev and test builds are untouched:
 // no key, fail-closed at runtime.
 //
-// Both variables are declared with `rerun-if-env-changed`: a rebuild with
-// another key re-runs this script and recompiles the crate (checked on cargo
-// 1.99.1). build-release.sh does not rely on that alone — it checks the
-// finished artifact for the key.
+// `ECHOEYE_TEST_FAIL` is the stand's failure insert (DECISIONS §11, the
+// `option_env!` in src/testfail.rs): unset in every dev, test and
+// production build — the insert is compiled to a comparison with `None`.
+//
+// All three variables are declared with `rerun-if-env-changed`: a rebuild
+// with another key re-runs this script and recompiles the crate (checked on
+// cargo 1.99.1). build-release.sh does not rely on that alone — it checks
+// the finished artifact for the key.
 
 use std::env;
 use std::process::exit;
@@ -19,6 +23,7 @@ use std::process::exit;
 fn main() {
     println!("cargo:rerun-if-env-changed=ECHOEYE_RELEASE_PUBKEY");
     println!("cargo:rerun-if-env-changed=ECHOEYE_ALLOW_UNSIGNED_BUILD");
+    println!("cargo:rerun-if-env-changed=ECHOEYE_TEST_FAIL");
 
     match var("ECHOEYE_RELEASE_PUBKEY").as_deref() {
         Some(hex) if !is_pubkey(hex) => {
