@@ -756,6 +756,229 @@ pub fn precheck_install(
     Ok(StagedRelease { manifest, path })
 }
 
+// ---------- stage 10a-1: publish side — release key file, hashing, seeding ----------
+
+/// Default private release key location (DECISIONS §6): under `$HOME`,
+/// outside every node directory (where `network_secret` lives) and outside
+/// the repository (`*.key` is ignored by git).
+pub const RELEASE_KEY_DEFAULT_RELATIVE: &str = ".config/echoeye/release.key";
+
+/// `$HOME/<RELEASE_KEY_DEFAULT_RELATIVE>`. `Err` when `HOME` is unset — the
+/// operator then has to name the key with `--key`.
+pub fn default_release_key_path() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("HOME is not set: name the key with --key")?;
+    Ok(PathBuf::from(home).join(RELEASE_KEY_DEFAULT_RELATIVE))
+}
+
+/// A fresh ed25519 release key — the same primitive as the node keygen,
+/// another purpose (the signing domain keeps the two apart).
+pub fn generate_release_key() -> SigningKey {
+    SigningKey::generate(&mut rand::rngs::OsRng)
+}
+
+/// `echoeye release keygen`: write `key` as its 64-hex seed to `path` with
+/// mode 0600 (created private, then renamed into place) and refuse to touch
+/// an existing file. Returns the PUBLIC key as 64 hex chars — the only thing
+/// `keygen` may print. The seed never leaves this function and the file.
+pub fn write_release_key_file(path: &Path, key: &SigningKey) -> Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    ensure!(
+        !path.exists(),
+        "refusing to overwrite an existing release key: {}",
+        path.display()
+    );
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create {}", parent.display()))?;
+    }
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("create {}", tmp.display()))?;
+    std::io::Write::write_all(&mut file, hex::encode(key.to_bytes()).as_bytes())
+        .with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))?;
+    Ok(hex::encode(key.verifying_key().to_bytes()))
+}
+
+/// `release publish --key <path>`: load the private key. Fail-closed: a
+/// missing or non-regular file, any group/other permission bit (not 0600),
+/// non-hex or a length other than 32 bytes is an error. The error text never
+/// carries the file contents.
+pub fn load_release_key(path: &Path) -> Result<SigningKey> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("release key {} is unreadable", path.display()))?;
+    ensure!(meta.is_file(), "release key {} is not a regular file", path.display());
+    let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+    ensure!(
+        mode & 0o077 == 0,
+        "release key {} is too open (mode {:o}); chmod 600 it first",
+        path.display(),
+        mode
+    );
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let bytes: [u8; 32] = hex::decode(text.trim())
+        .context("release key is not hex")?
+        .try_into()
+        .map_err(|v: Vec<u8>| {
+            anyhow!("release key must be 32 bytes (64 hex), got {} bytes", v.len())
+        })?;
+    Ok(SigningKey::from_bytes(&bytes))
+}
+
+/// Unix seconds → RFC3339 in UTC, `YYYY-MM-DDTHH:MM:SSZ` — the manifest's
+/// informational `released_at` (no clock is trusted anywhere, so no time
+/// crate is pulled in for one field). Calendar by Howard Hinnant's
+/// `civil_from_days`.
+pub fn unix_to_rfc3339(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let secs = unix_secs % 86_400;
+    let (h, m, s) = (secs / 3_600, (secs % 3_600) / 60, secs % 60);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mth = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mth <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mth:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+/// What `publish_local` produced: the signed manifest, its envelope and the
+/// seeded copy under `releases/<version>/`.
+#[derive(Debug, Clone)]
+pub struct PublishedRelease {
+    pub manifest: ReleaseManifest,
+    pub announce: ReleaseAnnounce,
+    /// `<dir>/releases/<version>/<file>` — in place before anything is announced.
+    pub file: PathBuf,
+}
+
+/// Publish side (DECISIONS §7, answer 7), the local half of `echoeye release
+/// publish`: hash `artifact`, build the one-artifact manifest for `target`
+/// and `version`, sign it with `key`, then copy the artifact to
+/// `<dir>/releases/<version>/echoeye` (tmp + 0755 + rename; the copy is
+/// re-hashed). The seed node's daemon takes it from here: `check_seeded_file`
+/// on `POST /api/release/announce`, the neighbours over `GET
+/// /api/release/bin`. `version` and `min_runner` must be strict semver;
+/// `min_runner` is the oldest node version whose updater may install it.
+/// Nothing here talks to the network or prints anything.
+pub fn publish_local(
+    dir: &Path,
+    artifact: &Path,
+    version: &str,
+    key: &SigningKey,
+    target: &str,
+    min_runner: &str,
+) -> Result<PublishedRelease> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let version = semver::Version::parse(version).context("bad release version")?;
+    semver::Version::parse(min_runner).context("bad min_runner")?;
+    ensure!(
+        !target.is_empty() && !target.contains('/') && !target.contains(' '),
+        "bad target triple {target:?}"
+    );
+    let (size, sha256) = hash_file(artifact)?;
+    ensure!(size > 0, "artifact {} is empty", artifact.display());
+    let manifest = ReleaseManifest {
+        format: MANIFEST_FORMAT,
+        version: version.to_string(),
+        released_at: unix_to_rfc3339(unix_now()),
+        key_id: key_id(&key.verifying_key()),
+        artifacts: vec![PlatformArtifact {
+            target: target.to_string(),
+            file: RELEASE_BIN_DEFAULT.to_string(),
+            size,
+            sha256,
+            min_runner: min_runner.to_string(),
+        }],
+    };
+    let announce = sign_manifest(&manifest, key)?;
+    let dir_version = release_version_dir(dir, &version.to_string())?;
+    std::fs::create_dir_all(&dir_version)
+        .with_context(|| format!("create {}", dir_version.display()))?;
+    let file = dir_version.join(RELEASE_BIN_DEFAULT);
+    let tmp = dir_version.join(format!("{RELEASE_BIN_DEFAULT}.seed.tmp"));
+    std::fs::copy(artifact, &tmp)
+        .with_context(|| format!("copy {} to {}", artifact.display(), tmp.display()))?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("chmod 755 {}", tmp.display()))?;
+    std::fs::rename(&tmp, &file)
+        .with_context(|| format!("rename to {}", file.display()))?;
+    let (copied_size, copied_sha) = hash_file(&file)?;
+    ensure!(
+        copied_size == size && copied_sha == manifest.artifacts[0].sha256,
+        "the seeded copy {} does not match the artifact",
+        file.display()
+    );
+    Ok(PublishedRelease { manifest, announce, file })
+}
+
+/// Daemon side of the seed (`POST /api/release/announce`, stage 10a-2): the
+/// manifest's artifact for THIS platform must already lie in
+/// `<dir>/releases/<version>/<file>` with the signed size and sha256 and an
+/// execute bit — the announce only vouches for what is on disk. Returns the
+/// file's path; every failure says which check did not hold.
+pub fn check_seeded_file(dir: &Path, manifest: &ReleaseManifest) -> Result<PathBuf> {
+    let artifact = manifest.platform_artifact()?;
+    let path = release_version_dir(dir, &manifest.version)?.join(&artifact.file);
+    let meta = std::fs::metadata(&path).with_context(|| {
+        format!(
+            "release {} is not seeded: {} is missing",
+            manifest.version,
+            path.display()
+        )
+    })?;
+    ensure!(
+        meta.is_file() && meta.len() == artifact.size,
+        "release {} is seeded with wrong size: got {}, expected {}",
+        manifest.version,
+        meta.len(),
+        artifact.size
+    );
+    let (_, actual) = hash_file(&path)?;
+    ensure!(
+        actual == artifact.sha256.to_lowercase(),
+        "release {} is seeded with wrong sha256",
+        manifest.version
+    );
+    let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+    ensure!(mode & 0o111 != 0, "release {} is not executable", manifest.version);
+    Ok(path)
+}
+
+/// `(size, lowercase hex sha256)` of a file, streamed in 64 KiB chunks —
+/// the artifact at publish time and its copy on the seed node.
+pub fn hash_file(path: &Path) -> Result<(u64, String)> {
+    use std::io::Read;
+
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok((size, hex::encode(hasher.finalize())))
+}
+
 /// Drop old release directories so that at most `keep` remain in total
 /// (DECISIONS §12: `current` + `previous` + [`RELEASES_KEEP_DEFAULT`]).
 /// Never touched, whatever `keep` says: the versions `current` and
@@ -9849,5 +10072,141 @@ mod report_tests {
                 "state", "target", "wait_reason", "wave",
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ee-publish-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path).unwrap().permissions())
+    }
+
+    /// A stand-in for a built binary: executable bytes on disk.
+    fn fake_artifact(dir: &Path, body: &[u8]) -> PathBuf {
+        let p = dir.join("artifact-bin");
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[test]
+    fn release_key_file_is_private_round_trips_and_never_overwrites() {
+        let dir = tmpdir("key");
+        let path = dir.join("keys").join("release.key");
+        let key: SigningKey = generate_release_key();
+
+        let pubkey_hex = write_release_key_file(&path, &key).unwrap();
+        assert_eq!(pubkey_hex, hex::encode(key.verifying_key().to_bytes()));
+        assert_eq!(pubkey_hex.len(), 64);
+        assert_eq!(mode_of(&path) & 0o777, 0o600);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, hex::encode(key.to_bytes()));
+        assert_ne!(text, pubkey_hex, "the file is the seed, the return value the pubkey");
+        assert_eq!(load_release_key(&path).unwrap().to_bytes(), key.to_bytes());
+
+        // A second keygen over the same path is refused and leaves the file intact.
+        let err = write_release_key_file(&path, &generate_release_key()).unwrap_err();
+        assert!(format!("{err:#}").contains("refusing to overwrite"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(!PathBuf::from(format!("{}.tmp", path.display())).exists());
+
+        // Too open, not a regular file, not hex, missing: every one is refused.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = load_release_key(&path).unwrap_err();
+        assert!(format!("{err:#}").contains("too open"), "{err:#}");
+        assert!(load_release_key(&dir).is_err());
+        let junk = dir.join("junk.key");
+        std::fs::write(&junk, "not-hex").unwrap();
+        std::fs::set_permissions(&junk, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load_release_key(&junk).is_err());
+        assert!(load_release_key(&dir.join("missing.key")).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_release_key_path_lives_under_home() {
+        let p = default_release_key_path().unwrap();
+        let home = std::env::var_os("HOME").unwrap();
+        assert_eq!(p, PathBuf::from(home).join(RELEASE_KEY_DEFAULT_RELATIVE));
+        assert!(p.ends_with(".config/echoeye/release.key"));
+    }
+
+    #[test]
+    fn unix_to_rfc3339_known_instants() {
+        assert_eq!(unix_to_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(unix_to_rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(unix_to_rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn publish_local_seeds_the_file_and_signs_the_manifest() {
+        let dir = tmpdir("seed");
+        let body: &[u8] = b"#!/bin/sh\necho fake echoeye\n";
+        let artifact = fake_artifact(&dir, body);
+        let key = generate_release_key();
+        let other = generate_release_key();
+        let target = current_target();
+
+        assert!(hash_file(&dir.join("nope")).is_err());
+        let empty = dir.join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(publish_local(&dir, &empty, "0.3.0", &key, &target, "0.3.0").is_err());
+        assert!(publish_local(&dir, &artifact, "not-semver", &key, &target, "0.3.0").is_err());
+        assert!(publish_local(&dir, &artifact, "0.3.0", &key, "x/y", "0.3.0").is_err());
+        assert!(!dir.join("releases").exists(), "a refused publish seeds nothing");
+
+        let released = publish_local(&dir, &artifact, "0.3.0", &key, &target, "0.3.0").unwrap();
+        let m = &released.manifest;
+        assert_eq!(m.format, MANIFEST_FORMAT);
+        assert_eq!(m.version, "0.3.0");
+        assert_eq!(m.key_id, key_id(&key.verifying_key()));
+        assert_eq!(m.released_at.len(), 20);
+        assert!(m.released_at.ends_with('Z'));
+        assert_eq!(m.artifacts.len(), 1);
+        let a = &m.artifacts[0];
+        assert_eq!(a.target, target);
+        assert_eq!(a.file, RELEASE_BIN_DEFAULT);
+        assert_eq!(a.size, body.len() as u64);
+        assert_eq!(a.sha256, hex::encode(Sha256::digest(body)));
+        assert_eq!(a.min_runner, "0.3.0");
+
+        // The envelope verifies with the publisher's key and with nobody else's.
+        let parsed = verify_manifest(&released.announce.payload, &released.announce.sig, Some(&key.verifying_key())).unwrap();
+        assert_eq!(&parsed, m);
+        assert!(verify_manifest(&released.announce.payload, &released.announce.sig, Some(&other.verifying_key())).is_err());
+
+        // The copy is where the seed daemon and the neighbours look for it.
+        let expected = dir.join("releases").join("0.3.0").join("echoeye");
+        assert_eq!(released.file, expected);
+        assert_eq!(std::fs::read(&expected).unwrap(), body);
+        assert_ne!(mode_of(&expected) & 0o111, 0);
+        assert!(!dir.join("releases").join("0.3.0").join("echoeye.seed.tmp").exists());
+
+        // The daemon-side check passes on the copy and fails once it is damaged.
+        assert_eq!(check_seeded_file(&dir, m).unwrap(), expected);
+        std::fs::write(&expected, b"damaged").unwrap();
+        let err = check_seeded_file(&dir, m).unwrap_err();
+        assert!(format!("{err:#}").contains("wrong size"), "{err:#}");
+
+        // A manifest for another platform names nothing this node can check.
+        let foreign = publish_local(&dir, &artifact, "0.3.1", &key, "aarch64-unknown-linux-musl", "0.3.0").unwrap();
+        let err = check_seeded_file(&dir, &foreign.manifest).unwrap_err();
+        assert!(format!("{err:#}").contains("no artifact for"), "{err:#}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

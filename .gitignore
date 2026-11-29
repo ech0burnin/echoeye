@@ -9,6 +9,8 @@ logs/
 .env
 .env.*
 *.local
+# echoeye binary releases: the private release key never enters the repo (DECISIONS §6)
+*.key
 # OS junk
 .DS_Store
 Thumbs.db
