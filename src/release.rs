@@ -3540,6 +3540,36 @@ impl UpdateLoop {
         let now = facts.now_secs;
         let mut next = current.clone();
         let mut sources_left = sources.len();
+        // Stage 11-r1: the node's OWN artifact is not a network source, but
+        // it is exactly what the download would have produced. The seed's
+        // `publish_local` (stage 10a-1) put the signed bytes at
+        // `<dir>/releases/<target>/<file>` BEFORE the announce (DECISIONS
+        // §7: the seed has the target at once), so the file goes through the
+        // same gate as a fetched one and is staged at once. A missing file is
+        // the ordinary way; a present one that fails the gate is NOT a
+        // source and is never removed here (it may be a rollback leftover
+        // of another payload): warn and ask the neighbours as before.
+        let own = release_version_dir(&dir, &version)?.join(&artifact.file);
+        if own.is_file() {
+            match precheck_install(&dir, &facts.running, ann, pubkey) {
+                Ok(_staged) => {
+                    tracing::info!(
+                        version = %target,
+                        path = %own.display(),
+                        "release staged from local artifact"
+                    );
+                    next = update_step(&next, UpdateEvent::DownloadFinished, facts)?;
+                    Self::commit(&dir, current, &next)?;
+                    return Ok(next);
+                }
+                Err(e) => tracing::warn!(
+                    target = %target,
+                    path = %own.display(),
+                    error = %format!("{e:#}"),
+                    "own release file is not a usable source; asking the neighbours"
+                ),
+            }
+        }
         if sources.is_empty() {
             // Nobody to ask is not an attempt: the machine says «нет источника».
             let reason = format!("никто не имеет {target}");
@@ -8553,6 +8583,100 @@ mod loop_tests {
         for d in dirs {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    /// Stage 11-r1 (found on the stand, scenario 1): the seed node has the
+    /// published artifact at `releases/<target>/echoeye` and NO neighbour
+    /// that has the target — it stages from its own file, verified by the
+    /// usual gate, without a single request.
+    #[tokio::test]
+    async fn loop_tick_stages_from_the_seeds_own_artifact() {
+        let key = test_key();
+        let body = good_body();
+        let ann = signed_for(&body, &key);
+        let (dir, state, opts) = updater("seed-own", &ann, &key, auto_config(), &[]).await;
+        install_running(&dir);
+        let own = staged_file(&dir);
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, &body).unwrap();
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut update = UpdateLoop::new(state, opts);
+
+        let out = update.tick().await.unwrap();
+        assert_eq!((out.before, out.after), (ReleaseState::Idle, ReleaseState::Waiting));
+
+        let out = update.tick().await.unwrap();
+        assert_eq!(
+            (out.before, out.after),
+            (ReleaseState::Waiting, ReleaseState::Staged),
+            "{}",
+            out.reason
+        );
+        assert_eq!(out.target, Some(v(TARGET)));
+        assert_eq!(std::fs::read(&own).unwrap(), body, "the own file stays as published");
+        let on_disk = load_update_state(&dir).unwrap();
+        assert_eq!(on_disk.state, ReleaseState::Staged);
+        assert!(on_disk.pending.is_none(), "pending is stage 7b-2");
+        cleanup(&[&dir]);
+    }
+
+    /// Stage 11-r1: a file of the target version that is NOT what the signed
+    /// manifest promises (other bytes, same length) is no source: with nobody
+    /// to ask the node goes back to waiting with «нет источника», the file
+    /// is neither staged nor removed.
+    #[tokio::test]
+    async fn loop_tick_does_not_stage_a_mismatching_own_artifact() {
+        let key = test_key();
+        let body = good_body();
+        let ann = signed_for(&body, &key);
+        let (dir, state, opts) = updater("seed-own-bad", &ann, &key, auto_config(), &[]).await;
+        install_running(&dir);
+        let own = staged_file(&dir);
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, bad_body()).unwrap();
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut update = UpdateLoop::new(state, opts);
+
+        let out = update.tick().await.unwrap();
+        assert_eq!((out.before, out.after), (ReleaseState::Idle, ReleaseState::Waiting));
+
+        let out = update.tick().await.unwrap();
+        assert_eq!(out.before, ReleaseState::Waiting, "{}", out.reason);
+        assert_eq!(out.after, ReleaseState::Waiting, "{}", out.reason);
+        assert!(out.reason.starts_with("нет источника"), "reason: {}", out.reason);
+        assert_eq!(std::fs::read(&own).unwrap(), bad_body(), "the file is left in place");
+        assert_ne!(load_update_state(&dir).unwrap().state, ReleaseState::Staged);
+        cleanup(&[&dir]);
+    }
+
+    /// Stage 11-r1: a mismatching own file does not stop a good download —
+    /// the neighbour's verified bytes replace it and the node stages.
+    #[tokio::test]
+    async fn loop_tick_prefers_a_verified_download_over_a_mismatching_own_file() {
+        let key = test_key();
+        let body = good_body();
+        let ann = signed_for(&body, &key);
+        let src = source("own-bad-src", 2, &body).await;
+        let (dir, state, opts) =
+            updater("own-bad-src", &ann, &key, auto_config(), &addrs(&[&src])).await;
+        install_running(&dir);
+        let own = staged_file(&dir);
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, bad_body()).unwrap();
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut update = UpdateLoop::new(state, opts);
+
+        update.tick().await.unwrap();
+        let out = update.tick().await.unwrap();
+        assert_eq!(
+            (out.before, out.after),
+            (ReleaseState::Waiting, ReleaseState::Staged),
+            "{}",
+            out.reason
+        );
+        assert_eq!(std::fs::read(staged_file(&dir)).unwrap(), body, "the neighbour's bytes win");
+        assert_eq!(hits(&src), 1, "one request");
+        cleanup(&[&dir, &src.dir]);
     }
 
     // ---------- stage 7b-2: staged → pending, the restart runner, commands ----------
